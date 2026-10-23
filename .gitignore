@@ -1,0 +1,4 @@
+server/build/
+esp32_1/config.h
+__pycache__/
+*.pyc

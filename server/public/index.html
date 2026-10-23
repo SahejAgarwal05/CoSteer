@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Robot garage</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><p class="eyebrow">ROBOT GARAGE</p><h1>Choose your ESP32.</h1>
+      <p>Each player connects to one available robot. Other players can use other robots at the same time.</p>
+      <p>Hold <kbd>W</kbd> to move the left wheel forward. Hold <kbd>S</kbd> to reverse.
+      Release to stop. Preliminary test: commands appear in the ESP32 Serial Monitor.</p></header>
+    <p id="message" role="status" aria-live="polite">Looking for cars…</p>
+    <section id="cars" aria-label="Available robot cars"></section>
+    <section id="game" hidden aria-label="Game controls">
+      <div class="game-heading"><h2 id="car-name">Your car</h2><span id="timer"></span></div>
+      <div class="readings">
+        <div><span>Input pin</span><strong id="digital-pin">—</strong><small>GPIO</small></div>
+        <div><span>Digital reading</span><strong id="digital-value">—</strong><small id="digital-level">HIGH / LOW</small></div>
+        <div><span>User command</span><strong id="user-command">STOP</strong><small>W / S</small></div>
+      </div>
+      <p id="freshness"></p>
+      <div class="controls"><button id="forward" class="drive">W · Hold forward</button>
+        <button id="reverse" class="drive">S · Hold reverse</button>
+        <button id="stop" class="danger">Stop &amp; end game</button></div>
+      <p>Each game lasts two minutes. Leaving this tab ends the game.</p>
+    </section>
+    <footer>ESP32 devices appear when they send their pin reading. One player can reserve each device.</footer>
+  </main>
+</body>
+</html>
