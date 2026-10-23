@@ -17,7 +17,7 @@ using Time = Clock::time_point;
 constexpr int ONLINE_MS = 1500;
 constexpr int COMMAND_MS = 600;
 constexpr int SESSION_IDLE_MS = 3000;
-constexpr int GAME_MS = 120000;
+constexpr int GAME_MS = 300000;
 constexpr int DEVICE_LEASE_MS = 300;
 
 struct ApiError : std::runtime_error {
@@ -52,7 +52,10 @@ inline std::string newToken() {
 }
 struct Car {
     std::string id, name, bootId, session;
-    int digitalPin = 0, digitalValue = 0;
+    json digitalPin = nullptr, digitalValue = nullptr;
+    json distanceCm = nullptr, leftRpm = nullptr, rightRpm = nullptr;
+    bool gameEnded = false;
+    bool timerStarted = false;
     Time seen{}, started{}, commandAt{};
     int left = 0;
     int64_t sequence = -1;
@@ -65,10 +68,11 @@ class Game {
         c.session.clear();
         c.left = 0;
         c.sequence = -1;
+        c.timerStarted = false;
     }
     static void expire(Car& c, Time now) {
         if (!c.session.empty() && (age(now, c.seen) >= ONLINE_MS ||
-            age(now, c.started) >= GAME_MS || age(now, c.commandAt) >= SESSION_IDLE_MS)) release(c);
+            (c.timerStarted && age(now, c.started) >= GAME_MS) || age(now, c.commandAt) >= SESSION_IDLE_MS)) release(c);
         if (age(now, c.commandAt) >= COMMAND_MS) c.left = 0;
     }
     Car& find(const std::string& id, Time now) {
@@ -80,13 +84,19 @@ class Game {
     static void authorize(const Car& c, const std::string& token) {
         if (token.empty() || c.session.empty() || c.session != token) throw ApiError(403, "Session ended or invalid session token");
     }
+    static int64_t remaining(const Car& c, Time now) {
+        if (c.session.empty()) return 0;
+        return c.timerStarted ? std::max<int64_t>(0, GAME_MS - age(now, c.started)) : GAME_MS;
+    }
     static json view(const Car& c, Time now) {
         bool online = age(now, c.seen) < ONLINE_MS;
         return {{"id", c.id}, {"name", c.name}, {"online", online},
-                {"available", online && c.session.empty()}, {"in_game", !c.session.empty()},
+                {"available", online && c.session.empty() && !c.gameEnded}, {"in_game", !c.session.empty()},
                 {"digital_pin", c.digitalPin}, {"digital_value", c.digitalValue},
+                {"distance_cm", c.distanceCm}, {"left_rpm", c.leftRpm}, {"right_rpm", c.rightRpm},
+                {"game_ended", c.gameEnded},
                 {"telemetry_age_ms", age(now, c.seen)}, {"left_command", c.left},
-                {"remaining_ms", c.session.empty() ? 0 : std::max<int64_t>(0, GAME_MS - age(now, c.started))}};
+                {"timer_started", c.timerStarted}, {"remaining_ms", remaining(c, now)}};
     }
 public:
     json list(Time now = Clock::now()) {
@@ -101,11 +111,25 @@ public:
         // Validate the complete sample before changing any state.
         auto name = textField(j, "name", 64);
         auto boot = textField(j, "boot_id", 64);
-        if (!j.contains("digital_pin") || !j["digital_pin"].is_number_integer() ||
-            !j.contains("digital_value") || !j["digital_value"].is_number_integer())
-            throw ApiError(400, "digital_pin and digital_value must be integers");
-        auto pin = static_cast<int>(numberField(j, "digital_pin", 0, 48));
-        auto value = static_cast<int>(numberField(j, "digital_value", 0, 1));
+        json pin = nullptr, value = nullptr;
+        if (j.contains("digital_pin") || j.contains("digital_value")) {
+            if (!j.contains("digital_pin") || !j["digital_pin"].is_number_integer() ||
+                !j.contains("digital_value") || !j["digital_value"].is_number_integer())
+                throw ApiError(400, "digital_pin and digital_value must be integers");
+            pin = static_cast<int>(numberField(j, "digital_pin", 0, 48));
+            value = static_cast<int>(numberField(j, "digital_value", 0, 1));
+        }
+        // Missing/null means unavailable, never a fabricated zero measurement.
+        auto reading = [&](const char* key, double high) -> json {
+            if (!j.contains(key) || j[key].is_null()) return nullptr;
+            return numberField(j, key, 0, high);
+        };
+        auto distance = reading("distance_cm", 1000);
+        auto leftRpm = reading("left_rpm", 100000);
+        auto rightRpm = reading("right_rpm", 100000);
+        if (j.contains("game_ended") && !j["game_ended"].is_boolean())
+            throw ApiError(400, "game_ended must be a boolean");
+        const bool ended = j.value("game_ended", false);
         if (!cars_.count(id)) {
             // Forget long-offline devices, then bound registry memory use.
             for (auto it = cars_.begin(); it != cars_.end();) {
@@ -118,14 +142,24 @@ public:
         if (c.bootId != boot) release(c);
         c.id = id; c.name = name; c.bootId = boot;
         c.digitalPin = pin; c.digitalValue = value; c.seen = now;
+        c.distanceCm = distance; c.leftRpm = leftRpm; c.rightRpm = rightRpm;
+        c.gameEnded = ended;
+        if (ended) release(c);
+        // Start once, using the current authenticated command and this fresh pin sample.
+        if (!c.session.empty() && !c.timerStarted && c.left == 1 && pin == 18 && value == 1) {
+            c.timerStarted = true;
+            c.started = now;
+        }
         int ttl = c.session.empty() ? 0 : static_cast<int>(std::min<int64_t>(
-            DEVICE_LEASE_MS, std::min(COMMAND_MS - age(now, c.commandAt), GAME_MS - age(now, c.started))));
-        return {{"left", c.left}, {"ttl_ms", std::max(0, ttl)}, {"game_active", !c.session.empty()}};
+            DEVICE_LEASE_MS, std::min<int64_t>(COMMAND_MS - age(now, c.commandAt), remaining(c, now))));
+        return {{"left", c.left}, {"ttl_ms", std::max(0, ttl)}, {"game_active", !c.session.empty()},
+                {"timer_started", c.timerStarted}, {"remaining_ms", remaining(c, now)}};
     }
     json start(const std::string& id, Time now = Clock::now()) {
         auto& c = find(id, now);
         if (age(now, c.seen) >= ONLINE_MS) throw ApiError(409, "Car is offline");
         if (!c.session.empty()) throw ApiError(409, "Car is already in use");
+        if (c.gameEnded) throw ApiError(409, "Reset the robot game-ended signal before starting");
         c.session = newToken(); c.started = now; c.commandAt = now; c.left = 0; c.sequence = -1;
         return {{"session_token", c.session}, {"duration_ms", GAME_MS}, {"car", view(c, now)}};
     }

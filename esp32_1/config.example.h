@@ -14,3 +14,10 @@ constexpr char CAR_NAME[] = "Robot car 01";
 // Preliminary test: read this GPIO using INPUT_PULLUP.
 // Leave disconnected for HIGH (1), or connect it to GND for LOW (0).
 constexpr int TEST_INPUT_PIN = 27;
+
+// Optional MCX sensor input. Leave RX at -1 to test via USB Serial Monitor.
+// Choose free pins for your board. Never share TEST_INPUT_PIN or USB Serial pins.
+// Add these #defines to your existing config.h when ready; do not replace credentials.
+#define SENSOR_UART_RX_PIN -1
+#define SENSOR_UART_TX_PIN -1
+#define SENSOR_UART_BAUD 115200

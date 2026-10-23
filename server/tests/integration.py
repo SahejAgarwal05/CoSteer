@@ -103,6 +103,58 @@ class ServerTest(unittest.TestCase):
         for path in ("/app.js", "/style.css"):
             self.assertEqual(self.request(path, raw=True)[0], 200)
 
+    def test_sensor_telemetry_and_game_end(self):
+        auth = {"Authorization": "Bearer " + SECRET}
+        path = "/api/robots/sensor-car/telemetry"
+        sample = {"name": "Sensor car", "boot_id": "s1", "distance_cm": 25.4,
+                  "left_rpm": 0, "right_rpm": 120.5, "game_ended": False}
+        self.assertEqual(self.request(path, sample, auth)[0], 200)
+        token = self.request("/api/cars/sensor-car/start", {})[1]["session_token"]
+        session = {"X-Session-Token": token}
+        self.assertEqual(self.request("/api/cars/sensor-car/control", {"left": 1, "seq": 0}, session)[0], 200)
+        self.assertEqual(self.request(path, {**sample, "game_ended": "true"}, auth)[0], 400)
+        reply = self.request(path, {**sample, "game_ended": True}, auth)[1]
+        self.assertEqual(reply, {"left": 0, "ttl_ms": 0, "game_active": False,
+                                 "timer_started": False, "remaining_ms": 0})
+        car = next(c for c in self.request("/api/cars")[1]["cars"] if c["id"] == "sensor-car")
+        for key in ("distance_cm", "left_rpm", "right_rpm"):
+            self.assertEqual(car[key], sample[key])
+        self.assertTrue(car["game_ended"])
+        self.assertFalse(car["available"])
+        self.assertEqual(self.request("/api/cars/sensor-car/start", {})[0], 409)
+        self.assertEqual(self.request("/api/cars/sensor-car/control", {"left": 1, "seq": 1}, session)[0], 403)
+        self.assertEqual(self.request(path, {**sample, "distance_cm": None}, auth)[0], 200)
+        self.assertEqual(self.request("/api/cars/sensor-car/start", {})[0], 200)
+
+    def test_synchronized_countdown(self):
+        auth = {"Authorization": "Bearer " + SECRET}
+        path = "/api/robots/sync-car/telemetry"
+        sample = {"name": "Sync car", "boot_id": "sync-boot", "digital_pin": 18, "digital_value": 0}
+        self.assertEqual(self.request(path, sample, auth)[0], 200)
+        start = self.request("/api/cars/sync-car/start", {})[1]
+        session = {"X-Session-Token": start["session_token"]}
+        self.assertEqual(start["duration_ms"], 300000)
+        self.assertFalse(start["car"]["timer_started"])
+        self.request("/api/cars/sync-car/control", {"left": 1, "seq": 0}, session)
+        self.assertFalse(self.request(path, sample, auth)[1]["timer_started"])
+        sample["digital_value"] = 1
+        reply = self.request(path, sample, auth)[1]
+        self.assertTrue(reply["timer_started"])
+        self.assertEqual(reply["remaining_ms"], 300000)
+        self.request("/api/cars/sync-car/control", {"left": 0, "seq": 1}, session)
+        sample["digital_value"] = 0
+        time.sleep(0.03)
+        reply = self.request(path, sample, auth)[1]
+        self.assertTrue(reply["timer_started"])
+        self.assertLess(reply["remaining_ms"], 300000)
+        car = next(c for c in self.request("/api/cars")[1]["cars"] if c["id"] == "sync-car")
+        self.assertTrue(car["timer_started"])
+        self.assertLessEqual(car["remaining_ms"], reply["remaining_ms"])
+        self.request("/api/cars/sync-car/stop", {}, session)
+        reply = self.request(path, sample, auth)[1]
+        self.assertFalse(reply["timer_started"])
+        self.assertEqual(reply["remaining_ms"], 0)
+
     def test_multiple_users_choose_different_robots(self):
         auth = {"Authorization": "Bearer " + SECRET}
         ids = ["multi-esp-a", "multi-esp-b"]

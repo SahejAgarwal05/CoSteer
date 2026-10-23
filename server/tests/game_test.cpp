@@ -10,6 +10,49 @@ template<class F> void fails(int code, F action) {
     catch (const ApiError& e) { assert(e.status == code); }
 }
 int main() {
+    // The synchronized timer needs a fresh W command and GPIO 18 HIGH together.
+    {
+        Game sync;
+        const auto t = Clock::now();
+        json sample = {{"name", "Sync car"}, {"boot_id", "sync-1"},
+                       {"digital_pin", 18}, {"digital_value", 1}};
+        assert(!sync.telemetry("sync", sample, t)["timer_started"]);
+        auto token = sync.start("sync", t)["session_token"].get<std::string>();
+        assert(sync.list(t)["cars"][0]["remaining_ms"] == GAME_MS);
+        sync.control("sync", token, {{"left", 1}, {"seq", 0}}, t);
+        sample["digital_pin"] = 27;
+        assert(!sync.telemetry("sync", sample, t + 10ms)["timer_started"]);
+        sample["digital_pin"] = 18; sample["digital_value"] = 0;
+        assert(!sync.telemetry("sync", sample, t + 20ms)["timer_started"]);
+        sync.control("sync", token, {{"left", -1}, {"seq", 1}}, t + 30ms);
+        sample["digital_value"] = 1;
+        assert(!sync.telemetry("sync", sample, t + 40ms)["timer_started"]);
+        sync.control("sync", token, {{"left", 1}, {"seq", 2}}, t + 50ms);
+        assert(!sync.telemetry("sync", sample, t + 650ms)["timer_started"]);
+        sync.control("sync", token, {{"left", 1}, {"seq", 3}}, t + 700ms);
+        auto reply = sync.telemetry("sync", sample, t + 710ms);
+        assert(reply["timer_started"] && reply["remaining_ms"] == GAME_MS);
+        // Releasing W and lowering the pin do not pause or restart the countdown.
+        sync.control("sync", token, {{"left", 0}, {"seq", 4}}, t + 800ms);
+        sample["digital_value"] = 0;
+        reply = sync.telemetry("sync", sample, t + 900ms);
+        assert(reply["timer_started"] && reply["remaining_ms"] == GAME_MS - 190);
+        assert(sync.list(t + 900ms)["cars"][0]["remaining_ms"] == reply["remaining_ms"]);
+        sync.control("sync", token, {{"left", 1}, {"seq", 5}}, t + 950ms);
+        sample["digital_value"] = 1;
+        assert(sync.telemetry("sync", sample, t + 1000ms)["remaining_ms"] == GAME_MS - 290);
+        sync.telemetry("other", sample, t + 1000ms);
+        auto otherToken = sync.start("other", t + 1000ms)["session_token"].get<std::string>();
+        assert(!sync.telemetry("other", sample, t + 1001ms)["timer_started"]);
+        sync.stop("sync", token, t + 1100ms);
+        assert(sync.telemetry("sync", sample, t + 1100ms)["remaining_ms"] == 0);
+        token = sync.start("sync", t + 1100ms)["session_token"].get<std::string>();
+        assert(!sync.telemetry("sync", sample, t + 1101ms)["timer_started"]);
+        sync.control("sync", token, {{"left", 1}, {"seq", 0}}, t + 1102ms);
+        assert(sync.telemetry("sync", sample, t + 1103ms)["timer_started"]);
+        sample["boot_id"] = "sync-2";
+        assert(!sync.telemetry("sync", sample, t + 1104ms)["timer_started"]);
+    }
     Game game;
     auto t = Clock::now();
     json sample = {{"name", "Test car"}, {"boot_id", "boot-1"},
@@ -48,27 +91,60 @@ int main() {
     reply = game.telemetry("car-1", sample, t + 6s);
     assert(reply["game_active"] == false);
     token = game.start("car-1", t + 6s)["session_token"];
-    // Continuous activity cannot extend the two-minute game deadline.
-    for (int i = 1; i < 120; ++i) {
+    // Continuous activity cannot extend the five-minute synchronized deadline.
+    sample["digital_pin"] = 18;
+    game.control("car-1", token, {{"left", 1}, {"seq", 0}}, t + 6s);
+    assert(game.telemetry("car-1", sample, t + 6s)["timer_started"] == true);
+    for (int i = 1; i < 300; ++i) {
         auto now = t + 6s + std::chrono::seconds(i);
         game.telemetry("car-1", sample, now);
         game.control("car-1", token, {{"left", 1}, {"seq", i}}, now);
     }
-    reply = game.telemetry("car-1", sample, t + 126s);
+    reply = game.telemetry("car-1", sample, t + 306s);
     assert(reply["left"] == 0 && reply["game_active"] == false);
     auto bad = sample; bad["digital_value"] = 2;
-    fails(400, [&] { game.telemetry("car-1", bad, t + 126s); });
+    fails(400, [&] { game.telemetry("car-1", bad, t + 306s); });
     bad = sample; bad["digital_value"] = 0.5;
-    fails(400, [&] { game.telemetry("car-1", bad, t + 126s); });
+    fails(400, [&] { game.telemetry("car-1", bad, t + 306s); });
     bad = sample; bad["digital_pin"] = 49;
-    fails(400, [&] { game.telemetry("car-1", bad, t + 126s); });
+    fails(400, [&] { game.telemetry("car-1", bad, t + 306s); });
     bad = sample; bad.erase("digital_value");
-    fails(400, [&] { game.telemetry("car-1", bad, t + 126s); });
+    fails(400, [&] { game.telemetry("car-1", bad, t + 306s); });
     sample["digital_value"] = 0;
-    game.telemetry("car-1", sample, t + 126s);
-    auto car = game.list(t + 126s)["cars"][0];
-    assert(car["digital_pin"] == 27 && car["digital_value"] == 0);
-    fails(409, [&] { game.start("car-1", t + 128s); });
+    game.telemetry("car-1", sample, t + 306s);
+    auto car = game.list(t + 306s)["cars"][0];
+    assert(car["digital_pin"] == 18 && car["digital_value"] == 0);
+    fails(409, [&] { game.start("car-1", t + 308s); });
     fails(404, [&] { game.start("missing", t); });
+    // Sensor-only telemetry, nullable readings, and robot-triggered game end.
+    Game sensors;
+    json sensor = {{"name", "Sensor car"}, {"boot_id", "s1"},
+                   {"distance_cm", 12.5}, {"left_rpm", 0}, {"right_rpm", 60.25}, {"game_ended", false}};
+    sensors.telemetry("s", sensor, t);
+    auto sensorToken = sensors.start("s", t)["session_token"].get<std::string>();
+    sensors.control("s", sensorToken, {{"left", 1}, {"seq", 0}}, t);
+    auto before = sensors.list(t);
+    for (const auto& key : {"distance_cm", "left_rpm", "right_rpm"}) {
+        for (const json& invalid : {json(-1), json("12"), json(true), json(100001)}) {
+            auto badSensor = sensor; badSensor[key] = invalid;
+            fails(400, [&] { sensors.telemetry("s", badSensor, t + 10ms); });
+            assert(sensors.list(t) == before);
+        }
+    }
+    auto badSensor = sensor; badSensor["game_ended"] = 1;
+    fails(400, [&] { sensors.telemetry("s", badSensor, t); });
+    sensor["game_ended"] = true;
+    auto endedReply = sensors.telemetry("s", sensor, t + 20ms);
+    assert(endedReply["left"] == 0 && endedReply["ttl_ms"] == 0 && !endedReply["game_active"]);
+    auto sensorView = sensors.list(t + 20ms)["cars"][0];
+    assert(sensorView["distance_cm"] == 12.5 && sensorView["left_rpm"] == 0);
+    assert(sensorView["right_rpm"] == 60.25 && sensorView["game_ended"] == true);
+    assert(sensorView["digital_pin"].is_null() && !sensorView["available"]);
+    fails(403, [&] { sensors.control("s", sensorToken, {{"left", 1}, {"seq", 1}}, t + 20ms); });
+    fails(409, [&] { sensors.start("s", t + 20ms); });
+    sensor["game_ended"] = false; sensor["distance_cm"] = nullptr;
+    sensors.telemetry("s", sensor, t + 30ms);
+    assert(sensors.list(t + 30ms)["cars"][0]["distance_cm"].is_null());
+    sensors.start("s", t + 30ms);
     std::cout << "Game state tests passed\n";
 }

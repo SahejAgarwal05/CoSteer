@@ -56,12 +56,12 @@ The ESP32 posts to `/api/robots/{id}/telemetry` every 100 ms, using `Authorizati
 The response contains the current user input (`left`: `1` = W, `-1` = S, `0` = STOP):
 
 ```json
-{"left":1,"ttl_ms":300,"game_active":true}
+{"left":1,"ttl_ms":300,"game_active":true,"timer_started":true,"remaining_ms":300000}
 ```
 
 `GET /api/cars` lists devices and their latest readings. The browser reserves a device with `POST /api/cars/{id}/start`, receives a session token, and sends `{"left":1,"seq":0}` to `/api/cars/{id}/control` with `X-Session-Token`. The sequence increases on each request. `POST /api/cars/{id}/stop` ends the session using the same token.
 
-One player may reserve each device. Games last two minutes. The server clears commands after 600 ms without browser updates, releases sessions after 3 seconds of inactivity, and marks devices offline after 1.5 seconds without telemetry. The ESP32 clears its received input on request failures, Wi-Fi loss, or command-lease expiry. The page's command display shows server state; Serial Monitor confirms receipt on the ESP32.
+One player may reserve each device. After a browser reserves a device, the synchronized five-minute timer waits until an authenticated W command overlaps a fresh GPIO 18 HIGH sample. It starts once per session and keeps counting when W is released or the pin goes LOW. The server is the time authority: the website displays its remaining time, and the ESP32 refreshes a local countdown from each telemetry response and prints MM:SS in Serial Monitor. Network latency introduces a small display offset; synchronization is approximate, not cycle-exact. Stopping, disconnecting, rebooting, or the robot game-ended signal releases the session; a new session must satisfy the trigger again. The server clears commands after 600 ms without browser updates, releases sessions after 3 seconds of inactivity, and marks devices offline after 1.5 seconds without telemetry. The ESP32 clears its received input on request failures, Wi-Fi loss, or command-lease expiry. The page's command display shows server state; Serial Monitor confirms receipt on the ESP32.
 
 This is a trusted-LAN test with no user accounts. Robot telemetry uses a shared token. Public deployment needs HTTPS and user authentication.
 

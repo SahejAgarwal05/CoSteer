@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <esp_system.h>
 #include "config.h"
+#include "sensor_telemetry.h"
 
 constexpr uint32_t UPDATE_MS = 100;
 constexpr uint32_t MAX_LEASE_MS = 300;
@@ -15,6 +16,43 @@ int previousPinValue = -1;
 uint32_t commandDeadline = 0;
 uint32_t lastPost = 0;
 uint32_t lastWifiAttempt = 0;
+bool syncTimerRunning = false;
+uint32_t syncTimerDeadline = 0;
+int previousTimerSecond = -1;
+
+void printSyncTimer() {
+  if (!syncTimerRunning) return;
+  const int32_t left = static_cast<int32_t>(syncTimerDeadline - millis());
+  const int seconds = left > 0 ? (left + 999) / 1000 : 0;
+  if (seconds != previousTimerSecond) {
+    previousTimerSecond = seconds;
+    Serial.printf("Synchronized timer: %02d:%02d\n", seconds / 60, seconds % 60);
+  }
+  if (seconds == 0) {
+    syncTimerRunning = false;
+    clearUserInput();
+  }
+}
+
+void syncTimer(const JsonDocument& command, uint32_t requestAt, uint32_t elapsed) {
+  if (!command["timer_started"].is<bool>() || !command["remaining_ms"].is<int>()) return;
+  const bool running = command["game_active"].as<bool>() && command["timer_started"].as<bool>();
+  const int remaining = command["remaining_ms"].as<int>();
+  if (!running || remaining <= 0 || remaining > 300000) {
+    if (syncTimerRunning) Serial.println("Synchronized timer ended or session released.");
+    syncTimerRunning = false;
+    previousTimerSecond = -1;
+    return;
+  }
+  if (!syncTimerRunning) {
+    Serial.println("Synchronized five-minute timer started.");
+    previousTimerSecond = -1;
+  }
+  syncTimerRunning = true;
+  // Estimate server sample time at the request midpoint; refresh each response.
+  syncTimerDeadline = requestAt + elapsed / 2 + static_cast<uint32_t>(remaining);
+  printSyncTimer();
+}
 
 void scanWiFi() {
   Serial.printf("Scanning for Wi-Fi; configured SSID=[%s]\n", WIFI_SSID);
@@ -46,6 +84,9 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   } else if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
     Serial.printf("Wi-Fi connected. ESP32 IP: %s; server: %s\n",
                   WiFi.localIP().toString().c_str(), SERVER_URL);
+    Serial.printf("Wi-Fi network: SSID=[%s] gateway=%s subnet=%s RSSI=%ld dBm\n",
+                  WiFi.SSID().c_str(), WiFi.gatewayIP().toString().c_str(),
+                  WiFi.subnetMask().toString().c_str(), static_cast<long>(WiFi.RSSI()));
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     const unsigned reason = info.wifi_sta_disconnected.reason;
     Serial.printf("Wi-Fi disconnected; reason=%u\n", reason);
@@ -82,13 +123,16 @@ void exchange() {
   sample["boot_id"] = bootId;
   sample["digital_pin"] = TEST_INPUT_PIN;
   sample["digital_value"] = pinValue;
+  appendSensorTelemetry(sample);
   String body;
   serializeJson(sample, body);
 
   WiFiClient client;
   HTTPClient http;
-  http.setConnectTimeout(120);
-  http.setTimeout(120);
+  // Allow TCP enough time to connect; stale command responses are still
+  // rejected below using MAX_ROUND_TRIP_MS and the server's command lease.
+  http.setConnectTimeout(1500);
+  http.setTimeout(1000);
   http.setReuse(false);
   const String url = String(SERVER_URL) + "/api/robots/" + CAR_ID + "/telemetry";
   if (!http.begin(client, url)) { clearUserInput(); return; }
@@ -98,10 +142,15 @@ void exchange() {
   const int status = http.POST(body);
   String response;
   if (status == HTTP_CODE_OK) response = http.getString();
+  const uint32_t elapsed = millis() - requestAt;
   http.end();
-  if (status != HTTP_CODE_OK || millis() - requestAt > MAX_ROUND_TRIP_MS) {
+  if (status != HTTP_CODE_OK || elapsed > MAX_ROUND_TRIP_MS) {
     clearUserInput();
-    Serial.printf("Telemetry request failed or timed out (HTTP %d)\n", status);
+    Serial.printf("Telemetry failed: HTTP=%d elapsed=%lu ms URL=%s\n",
+                  status, static_cast<unsigned long>(elapsed), url.c_str());
+    if (status < 0) Serial.printf("Transport error: %s\n", HTTPClient::errorToString(status).c_str());
+    else if (status == 401) Serial.println("Server rejected ROBOT_TOKEN; it must match the server token.");
+    else if (status == HTTP_CODE_OK) Serial.println("Server replied, but exceeded the 250 ms command deadline.");
     return;
   }
 
@@ -110,6 +159,7 @@ void exchange() {
       !command["ttl_ms"].is<int>() || !command["game_active"].is<bool>()) {
     clearUserInput(); return;
   }
+  syncTimer(command, requestAt, elapsed);
   const int input = command["left"].as<int>();
   const int ttl = command["ttl_ms"].as<int>();
   if (input < -1 || input > 1 || ttl <= 0 || ttl > static_cast<int>(MAX_LEASE_MS) ||
@@ -124,6 +174,7 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   pinMode(TEST_INPUT_PIN, INPUT_PULLUP);
+  beginSensorTelemetry();
   snprintf(bootId, sizeof(bootId), "%08lx%08lx",
            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
   WiFi.mode(WIFI_STA);
@@ -139,10 +190,14 @@ void setup() {
 }
 
 void loop() {
+  pollSensorTelemetry();
   const uint32_t now = millis();
+  printSyncTimer();
   if (commandDeadline != 0 && static_cast<int32_t>(now - commandDeadline) >= 0) clearUserInput();
   if (WiFi.status() != WL_CONNECTED) {
     clearUserInput();
+    syncTimerRunning = false;
+    previousTimerSecond = -1;
     if (now - lastWifiAttempt >= WIFI_ATTEMPT_MS) {
       lastWifiAttempt = now;
       Serial.printf("Still waiting for Wi-Fi (status=%d); retrying [%s]\n",

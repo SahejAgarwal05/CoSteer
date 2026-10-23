@@ -95,7 +95,8 @@ async function startGame(car) {
     held.clear(); paintControls();
     if (document.hidden) { await endGame(); return; }
     $('car-name').textContent = `${car.name} (${car.id})`; $('game').hidden = false;
-    message('Game started. Hold W or S to control the left wheel.');
+    $('timer').textContent = '05:00 · waiting for W + GPIO 18 HIGH';
+    message('Connected. Hold W with GPIO 18 HIGH to start the five-minute timer.');
     await sendControl();
   } catch (error) { message(error.message); }
   finally { starting = false; }
@@ -108,10 +109,10 @@ function render(cars) {
     identity.textContent = `ESP32 ID: ${car.id}`;
     const status = document.createElement('p');
     status.textContent = !car.online ? 'Offline' : session?.id === car.id ? 'Connected to you'
-      : car.available ? 'Available' : 'In use by another player';
+      : car.game_ended ? 'Game ended · reset robot to play again' : car.available ? 'Available' : 'In use by another player';
     const button = document.createElement('button');
     button.textContent = session?.id === car.id ? 'Connected' : !car.online ? 'Offline'
-      : !car.available ? 'In use' : 'Connect & start';
+      : car.game_ended ? 'Reset required' : !car.available ? 'In use' : 'Connect & start';
     button.disabled = !car.available || !!session || starting;
     button.addEventListener('click', () => void startGame(car));
     article.append(title, identity, status, button); return article;
@@ -120,12 +121,19 @@ function render(cars) {
   if (!session) return;
   const car = cars.find(c => c.id === session.id);
   if (!car || !car.online || !car.in_game) { void endGame('Car disconnected or game ended.'); return; }
-  $('digital-pin').textContent = car.digital_pin;
-  $('digital-value').textContent = car.digital_value;
-  $('digital-level').textContent = car.digital_value === 1 ? 'HIGH' : 'LOW';
+  $('digital-pin').textContent = car.digital_pin ?? '—';
+  $('digital-value').textContent = car.digital_value ?? '—';
+  $('digital-level').textContent = car.digital_value == null ? 'Unavailable' : car.digital_value === 1 ? 'HIGH' : 'LOW';
+  const measurement = value => Number.isFinite(value) ? value.toFixed(1) : '—';
+  $('distance').textContent = measurement(car.distance_cm);
+  $('left-rpm').textContent = measurement(car.left_rpm);
+  $('right-rpm').textContent = measurement(car.right_rpm);
+  $('game-status').textContent = car.game_ended ? 'Ended' : 'Not ended';
   $('user-command').textContent = car.left_command === 1 ? 'W' : car.left_command === -1 ? 'S' : 'STOP';
-  $('freshness').textContent = `Last pin update: ${car.telemetry_age_ms} ms ago`;
-  $('timer').textContent = `${Math.ceil(car.remaining_ms / 1000)}s remaining`;
+  $('freshness').textContent = `Last telemetry update: ${car.telemetry_age_ms} ms ago`;
+  const seconds = Math.ceil(car.remaining_ms / 1000);
+  const clock = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+  $('timer').textContent = car.timer_started ? `${clock} remaining` : '05:00 · waiting for W + GPIO 18 HIGH';
 }
 async function poll() {
   try {
