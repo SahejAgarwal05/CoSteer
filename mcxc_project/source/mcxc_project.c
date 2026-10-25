@@ -1,48 +1,438 @@
-/*
- * Copyright 2016-2026 NXP
- * All rights reserved.
- *
- * SPDX-License-Identifier: BSD-3-Clause
+/* MCXC444 sensor and actuator bring-up.
+ * Wiring assumes 3.3 V logic. Divide a 5 V ultrasonic ECHO to 3.3 V.
+ * Use external 3.3 V pull-ups for MPU6050 SDA/SCL. Power motors separately.
+ * Motors need a driver with two direction inputs and one PWM enable per wheel.
+ * Tie a driver STBY pin high if present. Use an active buzzer via a transistor.
+ * Check the actual modules and wiring before flashing. MPU6050 AD0 is LOW.
  */
-
-/**
- * @file    mcxc_project.c
- * @brief   Application entry point.
- */
-#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "board.h"
-#include "peripherals.h"
-#include "pin_mux.h"
 #include "clock_config.h"
 #include "fsl_debug_console.h"
-/* TODO: insert other include files here. */
+#include "peripherals.h"
+#include "pin_mux.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
 
-/* TODO: insert other definitions and declarations here. */
-
-/*
- * @brief   Application entry point.
+/* PTB0/1: I2C SCL/SDA (J4-2/4). PTC4/0: ultrasonic TRIG/ECHO
+ * (J1-7/5). PTC5: line (J1-15). PTC6/7: Hall L/R (J1-9/11).
+ * PTA12/13: PWM L/R (J1-8/J2-2). PTE20/21: left direction
+ * (J4-1/3). PTD2/3: right direction (J2-4/J1-6).
+ * PTE30: buzzer (J1-16). PTA4: board SW3. PTE22/23 free for UART.
  */
-int main(void) {
+#define MPU_SCL 0U
+#define MPU_SDA 1U
+#define TRIG 4U
+#define ECHO 0U
+#define LINE 5U
+#define HALL_L 6U
+#define HALL_R 7U
+#define PWM_L 12U
+#define PWM_R 13U
+#define DIR_L1 20U
+#define DIR_L2 21U
+#define DIR_R1 2U
+#define DIR_R2 3U
+#define BUZZER 30U
+#define BUTTON 4U
+#define RED 31U
+#define GREEN 5U
+#define BLUE 29U
+#define PULSES_PER_REV 20U /* Replace after measuring the wheel encoder. */
+#define OBSTACLE_CM 15U
+#define GAME_MS 300000U
+#define SAMPLE_MS 100U
+#define TEST_DUTY 20
 
-    /* Init board hardware. */
+typedef struct {
+    uint16_t distanceCm, leftRpm, rightRpm;
+    int16_t accelX, accelY, accelZ, gyroZ;
+    bool lineFound, sensorOk, gameEnded, gameStarted;
+    TickType_t startedAt;
+} SensorState;
+typedef enum { EVENT_COLLISION, EVENT_FINISH, EVENT_FAULT } Event;
+
+static QueueHandle_t eventQueue;
+static SemaphoreHandle_t stateMutex;
+static SensorState state;
+static volatile uint32_t leftPulses, rightPulses;
+
+static void output(PORT_Type *port, GPIO_Type *gpio, uint32_t pin)
+{
+    port->PCR[pin] = PORT_PCR_MUX(1);
+    gpio->PCOR = 1UL << pin;
+    gpio->PDDR |= 1UL << pin;
+}
+
+static void input(PORT_Type *port, GPIO_Type *gpio, uint32_t pin)
+{
+    port->PCR[pin] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    gpio->PDDR &= ~(1UL << pin);
+}
+
+static void delayUs(uint16_t us)
+{
+    uint16_t start = (uint16_t)TPM2->CNT;
+    while ((uint16_t)((uint16_t)TPM2->CNT - start) < us) { }
+}
+
+static void timersInit(void)
+{
+    /* Internal 8 MHz source. TPM2 /8 counts microseconds; TPM1 makes 10 kHz PWM. */
+    MCG->C1 |= MCG_C1_IRCLKEN_MASK;
+    MCG->C2 |= MCG_C2_IRCS_MASK;
+    MCG->SC &= ~MCG_SC_FCRDIV_MASK;
+    MCG->MC &= ~MCG_MC_LIRC_DIV2_MASK;
+    SIM->SOPT2 = (SIM->SOPT2 & ~SIM_SOPT2_TPMSRC_MASK) | SIM_SOPT2_TPMSRC(3);
+    SIM->SCGC6 |= SIM_SCGC6_TPM1_MASK | SIM_SCGC6_TPM2_MASK;
+    TPM2->SC = 0;
+    TPM2->MOD = 0xFFFFU;
+    TPM2->CNT = 0;
+    TPM2->SC = TPM_SC_PS(3) | TPM_SC_CMOD(1);
+    PORTA->PCR[PWM_L] = PORT_PCR_MUX(3);
+    PORTA->PCR[PWM_R] = PORT_PCR_MUX(3);
+    TPM1->SC = 0;
+    TPM1->MOD = 799U;
+    TPM1->CNT = 0;
+    TPM1->CONTROLS[0].CnSC = TPM_CnSC_MSB_MASK | TPM_CnSC_ELSB_MASK;
+    TPM1->CONTROLS[1].CnSC = TPM_CnSC_MSB_MASK | TPM_CnSC_ELSB_MASK;
+    TPM1->CONTROLS[0].CnV = 0;
+    TPM1->CONTROLS[1].CnV = 0;
+    TPM1->SC = TPM_SC_CMOD(1);
+}
+
+static void wheel(bool left, int percent)
+{
+    GPIO_Type *port = left ? GPIOE : GPIOD;
+    uint32_t a = left ? DIR_L1 : DIR_R1;
+    uint32_t b = left ? DIR_L2 : DIR_R2;
+    if (percent > 100) percent = 100;
+    if (percent < -100) percent = -100;
+    port->PCOR = (1UL << a) | (1UL << b);
+    if (percent > 0) port->PSOR = 1UL << a;
+    if (percent < 0) port->PSOR = 1UL << b;
+    TPM1->CONTROLS[left ? 0 : 1].CnV =
+        (uint32_t)(percent < 0 ? -percent : percent) * (TPM1->MOD + 1U) / 100U;
+}
+
+static void stopMotors(void)
+{
+    wheel(true, 0);
+    wheel(false, 0);
+}
+
+static void led(bool red, bool green)
+{
+    /* Board RGB LED is active low. Red + green appears yellow. */
+    GPIOE->PSOR = (1UL << RED) | (1UL << BLUE);
+    GPIOD->PSOR = 1UL << GREEN;
+    if (red) GPIOE->PCOR = 1UL << RED;
+    if (green) GPIOD->PCOR = 1UL << GREEN;
+}
+
+static void buzzer(bool on)
+{
+    if (on) GPIOE->PSOR = 1UL << BUZZER;
+    else GPIOE->PCOR = 1UL << BUZZER;
+}
+
+/* Simple open-drain software I2C for the MPU6050 at address 0x68. */
+static void i2cLow(uint32_t pin)
+{
+    GPIOB->PCOR = 1UL << pin;
+    GPIOB->PDDR |= 1UL << pin;
+}
+static void i2cRelease(uint32_t pin) { GPIOB->PDDR &= ~(1UL << pin); }
+static bool sclHigh(void)
+{
+    uint16_t start;
+    i2cRelease(MPU_SCL);
+    start = (uint16_t)TPM2->CNT;
+    while (!(GPIOB->PDIR & (1UL << MPU_SCL)))
+        if ((uint16_t)((uint16_t)TPM2->CNT - start) > 100U) return false;
+    delayUs(5);
+    return true;
+}
+static bool i2cStart(void)
+{
+    i2cRelease(MPU_SDA);
+    if (!sclHigh()) return false;
+    i2cLow(MPU_SDA);
+    delayUs(5);
+    i2cLow(MPU_SCL);
+    return true;
+}
+static void i2cStop(void)
+{
+    i2cLow(MPU_SDA);
+    delayUs(5);
+    (void)sclHigh();
+    i2cRelease(MPU_SDA);
+    delayUs(5);
+}
+static bool i2cWrite(uint8_t data)
+{
+    for (int bit = 7; bit >= 0; bit--) {
+        if (data & (1U << bit)) i2cRelease(MPU_SDA);
+        else i2cLow(MPU_SDA);
+        delayUs(5);
+        if (!sclHigh()) return false;
+        i2cLow(MPU_SCL);
+    }
+    i2cRelease(MPU_SDA);
+    delayUs(5);
+    if (!sclHigh()) return false;
+    bool ack = !(GPIOB->PDIR & (1UL << MPU_SDA));
+    i2cLow(MPU_SCL);
+    return ack;
+}
+static bool i2cRead(uint8_t *data, bool last)
+{
+    uint8_t value = 0;
+    i2cRelease(MPU_SDA);
+    for (int bit = 0; bit < 8; bit++) {
+        delayUs(5);
+        if (!sclHigh()) return false;
+        value = (uint8_t)((value << 1) | !!(GPIOB->PDIR & (1UL << MPU_SDA)));
+        i2cLow(MPU_SCL);
+    }
+    if (last) i2cRelease(MPU_SDA);
+    else i2cLow(MPU_SDA);
+    delayUs(5);
+    if (!sclHigh()) return false;
+    i2cLow(MPU_SCL);
+    i2cRelease(MPU_SDA);
+    *data = value;
+    return true;
+}
+static bool mpuWrite(uint8_t reg, uint8_t value)
+{
+    bool ok = i2cStart() && i2cWrite(0xD0) && i2cWrite(reg) && i2cWrite(value);
+    i2cStop();
+    return ok;
+}
+static bool mpuRead(uint8_t reg, uint8_t *data, uint8_t count)
+{
+    bool ok = i2cStart() && i2cWrite(0xD0) && i2cWrite(reg) &&
+              i2cStart() && i2cWrite(0xD1);
+    for (uint8_t i = 0; ok && i < count; i++) ok = i2cRead(&data[i], i == count - 1U);
+    i2cStop();
+    return ok;
+}
+static int16_t word(uint8_t high, uint8_t low)
+{
+    return (int16_t)(((uint16_t)high << 8) | low);
+}
+static bool readMpu(SensorState *sample)
+{
+    uint8_t b[14];
+    if (!mpuRead(0x3B, b, sizeof(b))) return false;
+    sample->accelX = word(b[0], b[1]);
+    sample->accelY = word(b[2], b[3]);
+    sample->accelZ = word(b[4], b[5]);
+    sample->gyroZ = word(b[12], b[13]);
+    return true;
+}
+
+static bool distance(uint16_t *cm)
+{
+    uint16_t start, pulse;
+    GPIOC->PCOR = 1UL << TRIG;
+    delayUs(2);
+    GPIOC->PSOR = 1UL << TRIG;
+    delayUs(10);
+    GPIOC->PCOR = 1UL << TRIG;
+    start = (uint16_t)TPM2->CNT;
+    while (!(GPIOC->PDIR & (1UL << ECHO)))
+        if ((uint16_t)((uint16_t)TPM2->CNT - start) > 30000U) return false;
+    start = (uint16_t)TPM2->CNT;
+    while (GPIOC->PDIR & (1UL << ECHO))
+        if ((uint16_t)((uint16_t)TPM2->CNT - start) > 30000U) return false;
+    pulse = (uint16_t)((uint16_t)TPM2->CNT - start);
+    *cm = pulse / 58U; /* HC-SR04-style pulse; verify against actual module. */
+    return true;
+}
+
+void PORTC_PORTD_IRQHandler(void)
+{
+    uint32_t flags = PORTC->ISFR;
+    if (flags & (1UL << HALL_L)) leftPulses++;
+    if (flags & (1UL << HALL_R)) rightPulses++;
+    PORTC->ISFR = flags & ((1UL << HALL_L) | (1UL << HALL_R));
+}
+
+static void hardwareInit(void)
+{
+    SIM->SCGC5 |= SIM_SCGC5_PORTA_MASK | SIM_SCGC5_PORTB_MASK |
+                  SIM_SCGC5_PORTC_MASK | SIM_SCGC5_PORTD_MASK | SIM_SCGC5_PORTE_MASK;
+    output(PORTC, GPIOC, TRIG);
+    input(PORTC, GPIOC, ECHO);
+    input(PORTC, GPIOC, LINE);
+    input(PORTC, GPIOC, HALL_L);
+    input(PORTC, GPIOC, HALL_R);
+    input(PORTA, GPIOA, BUTTON);
+    output(PORTE, GPIOE, DIR_L1);
+    output(PORTE, GPIOE, DIR_L2);
+    output(PORTD, GPIOD, DIR_R1);
+    output(PORTD, GPIOD, DIR_R2);
+    output(PORTE, GPIOE, BUZZER);
+    output(PORTE, GPIOE, RED);
+    output(PORTE, GPIOE, BLUE);
+    output(PORTD, GPIOD, GREEN);
+    led(false, false);
+    buzzer(false);
+    PORTB->PCR[MPU_SCL] = PORT_PCR_MUX(1);
+    PORTB->PCR[MPU_SDA] = PORT_PCR_MUX(1);
+    i2cRelease(MPU_SCL);
+    i2cRelease(MPU_SDA);
+    timersInit();
+    stopMotors();
+    PORTC->PCR[HALL_L] |= PORT_PCR_IRQC(9); /* Rising edge. */
+    PORTC->PCR[HALL_R] |= PORT_PCR_IRQC(9);
+    PORTC->ISFR = (1UL << HALL_L) | (1UL << HALL_R);
+    NVIC_SetPriority(PORTC_PORTD_IRQn, 3);
+    NVIC_ClearPendingIRQ(PORTC_PORTD_IRQn);
+    NVIC_EnableIRQ(PORTC_PORTD_IRQn);
+}
+
+static void sensorTask(void *arg)
+{
+    SensorState sample = {0};
+    bool oldObstacle = false, oldFault = false, oldFinish = false;
+    unsigned report = 0;
+    TickType_t last = xTaskGetTickCount();
+    uint8_t who = 0;
+    bool mpuReady = mpuRead(0x75, &who, 1) && who == 0x68 && mpuWrite(0x6B, 0);
+    (void)arg;
+    for (;;) {
+        uint32_t l, r;
+        bool rangeOk = distance(&sample.distanceCm);
+        bool motionOk = mpuReady && readMpu(&sample);
+        bool obstacle = rangeOk && sample.distanceCm <= OBSTACLE_CM;
+        sample.lineFound = !(GPIOC->PDIR & (1UL << LINE)); /* Active low. */
+        sample.sensorOk = rangeOk && motionOk;
+        taskENTER_CRITICAL();
+        l = leftPulses; r = rightPulses;
+        leftPulses = 0; rightPulses = 0;
+        taskEXIT_CRITICAL();
+        sample.leftRpm = (uint16_t)(l * 600U / PULSES_PER_REV);
+        sample.rightRpm = (uint16_t)(r * 600U / PULSES_PER_REV);
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            sample.gameEnded = state.gameEnded || sample.lineFound;
+            sample.gameStarted = state.gameStarted;
+            sample.startedAt = state.startedAt;
+            state = sample;
+            xSemaphoreGive(stateMutex);
+        }
+        if (sample.lineFound && !oldFinish) {
+            Event e = EVENT_FINISH;
+            xQueueSend(eventQueue, &e, 0);
+        } else if (obstacle && !oldObstacle) {
+            Event e = EVENT_COLLISION;
+            xQueueSend(eventQueue, &e, 0);
+        }
+        if (!sample.sensorOk && !oldFault) {
+            Event e = EVENT_FAULT;
+            xQueueSend(eventQueue, &e, 0);
+        }
+        oldObstacle = obstacle;
+        oldFault = !sample.sensorOk;
+        oldFinish = sample.lineFound;
+        if (++report == 10U) {
+            report = 0;
+            PRINTF("sensor ok=%d distance=%d cm line=%d Hall RPM L=%d R=%d gyroZ=%d\r\n",
+                   sample.sensorOk, sample.distanceCm, sample.lineFound,
+                   sample.leftRpm, sample.rightRpm, sample.gyroZ);
+        }
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
+    }
+}
+
+static void motorTask(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        SensorState current;
+        bool pressed = !(GPIOA->PDIR & (1UL << BUTTON));
+        bool valid = false;
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            if (pressed && state.sensorOk && !state.gameEnded && !state.gameStarted) {
+                state.gameStarted = true;
+                state.startedAt = xTaskGetTickCount();
+            }
+            if (state.gameStarted &&
+                xTaskGetTickCount() - state.startedAt >= pdMS_TO_TICKS(GAME_MS))
+                state.gameEnded = true;
+            current = state;
+            valid = true;
+            xSemaphoreGive(stateMutex);
+        }
+        /* Hold board SW3 for a low-speed test. Future UART commands replace it. */
+        if (valid && pressed && current.gameStarted && !current.gameEnded &&
+            current.sensorOk && current.distanceCm > OBSTACLE_CM) {
+            wheel(true, TEST_DUTY);
+            wheel(false, TEST_DUTY);
+        } else stopMotors();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void feedbackTask(void *arg)
+{
+    TickType_t buzzerUntil = 0;
+    (void)arg;
+    for (;;) {
+        Event e;
+        SensorState current;
+        TickType_t now;
+        if (xQueueReceive(eventQueue, &e, pdMS_TO_TICKS(50)) == pdTRUE) {
+            now = xTaskGetTickCount();
+            if (e == EVENT_COLLISION) buzzerUntil = now + pdMS_TO_TICKS(150);
+            if (e == EVENT_FINISH) buzzerUntil = now + pdMS_TO_TICKS(500);
+            if (e == EVENT_FAULT) buzzerUntil = now + pdMS_TO_TICKS(300);
+        }
+        now = xTaskGetTickCount();
+        buzzer((int32_t)(buzzerUntil - now) > 0);
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) != pdTRUE) continue;
+        current = state;
+        xSemaphoreGive(stateMutex);
+        if (current.gameEnded || !current.sensorOk)
+            led(((now / pdMS_TO_TICKS(100)) & 1U) == 0U, false);
+        else if (!current.gameStarted ||
+                 now - current.startedAt < pdMS_TO_TICKS(GAME_MS / 2U))
+            led(false, true);
+        else {
+            bool on = ((now / pdMS_TO_TICKS(500)) & 1U) == 0U;
+            led(on, on);
+        }
+    }
+}
+
+int main(void)
+{
     BOARD_InitBootPins();
     BOARD_InitBootClocks();
     BOARD_InitBootPeripherals();
 #ifndef BOARD_INIT_DEBUG_CONSOLE_PERIPHERAL
-    /* Init FSL debug console. */
     BOARD_InitDebugConsole();
 #endif
-
-    PRINTF("Hello World\r\n");
-
-    /* Force the counter to be placed into memory. */
-    volatile static int i = 0 ;
-    /* Enter an infinite loop, just incrementing a counter. */
-    while(1) {
-        i++ ;
-        /* 'Dummy' NOP to allow source level single stepping of
-            tight while() loop */
-        __asm volatile ("nop");
+    hardwareInit();
+    eventQueue = xQueueCreate(8, sizeof(Event));
+    stateMutex = xSemaphoreCreateMutex();
+    if (eventQueue == NULL || stateMutex == NULL ||
+        xTaskCreate(sensorTask, "sensors", configMINIMAL_STACK_SIZE + 200,
+                    NULL, 1, NULL) != pdPASS ||
+        xTaskCreate(motorTask, "motors", configMINIMAL_STACK_SIZE + 100,
+                    NULL, 2, NULL) != pdPASS ||
+        xTaskCreate(feedbackTask, "feedback", configMINIMAL_STACK_SIZE + 100,
+                    NULL, 2, NULL) != pdPASS) {
+        stopMotors(); led(true, false);
+        for (;;) { }
     }
-    return 0 ;
+    vTaskStartScheduler();
+    stopMotors();
+    for (;;) { }
 }
