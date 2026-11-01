@@ -21,9 +21,9 @@ Open `http://localhost:8080`. On other devices use `http://<server-LAN-IP>:8080`
 2. Copy `esp32_1/config.example.h` to `esp32_1/config.h`. Set Wi-Fi credentials, `SERVER_URL` to the server computer's LAN address, and `ROBOT_TOKEN` to match the server. Give each ESP32 a unique `CAR_ID`.
 3. Open [esp32_1/esp32_1.ino](esp32_1/esp32_1.ino), select your ESP32 board and port, and upload.
 4. Open Serial Monitor at **115200 baud**. Connect to the device on the website, then hold **W** or **S**. Serial Monitor prints the received command; releasing the key prints STOP.
-5. By default **GPIO 27** uses `INPUT_PULLUP`: leave it disconnected for **HIGH / 1**, or connect it to **GND** for **LOW / 0**. The reading updates on the website about ten times per second. Change `TEST_INPUT_PIN` in `config.h` if needed for your board.
+5. By default **GPIO 18** uses `INPUT_PULLUP`: leave it disconnected for **HIGH / 1**, or connect it to **GND** for **LOW / 0**. The reading updates on the website about ten times per second. This pin also matches the server's timer-start condition. Change `TEST_INPUT_PIN` and the server condition together if needed.
 
-This version has no motor output, MCX serial connection, encoder calculation, or ultrasonic code. Right-wheel control is left for later. GPIO 27 is a default for a classic ESP32 DevKit; choose an available input supporting an internal pull-up on your particular board. The input uses 3.3 V logic.
+This version has no motor output, MCX serial connection, encoder calculation, or ultrasonic code. The local joystick is sampled for a future right-wheel command, but it does not yet drive a motor. The example GPIO assignments target an ESP32-S2-MINI-1 and use 3.3 V logic; see `esp32_1/README.md` for joystick wiring.
 
 ## Protocol
 
@@ -50,7 +50,7 @@ Open two browser windows, connect each to a different ID, and check that their i
 The ESP32 posts to `/api/robots/{id}/telemetry` every 100 ms, using `Authorization: Bearer <ROBOT_TOKEN>`:
 
 ```json
-{"name":"Car 01","boot_id":"unique-per-boot","digital_pin":27,"digital_value":1}
+{"name":"Car 01","boot_id":"unique-per-boot","digital_pin":18,"digital_value":1}
 ```
 
 The response contains the current user input (`left`: `1` = W, `-1` = S, `0` = STOP):
