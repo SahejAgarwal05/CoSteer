@@ -63,7 +63,7 @@ typedef struct { char text[UART_LINE_SIZE]; } CommandLine;
 typedef struct {
     uint16_t distanceCm, leftRpm, rightRpm;
     int16_t accelX, accelY, accelZ, gyroZ;
-    bool lineFound, distanceOk, sensorOk, gameEnded, gameStarted;
+    bool lineFound, distanceOk, mpuOk, sensorOk, gameEnded, gameStarted;
     TickType_t startedAt;
 } SensorState;
 typedef enum { EVENT_COLLISION, EVENT_FINISH, EVENT_FAULT } Event;
@@ -437,6 +437,7 @@ static void sensorTask(void *arg)
         bool obstacle = rangeOk && sample.distanceCm <= OBSTACLE_CM;
         sample.lineFound = !(GPIOC->PDIR & (1UL << LINE)); /* Active low. */
         sample.distanceOk = rangeOk;
+        sample.mpuOk = motionOk;
         sample.sensorOk = rangeOk && motionOk;
         taskENTER_CRITICAL();
         l = leftPulses; r = rightPulses;
@@ -571,6 +572,7 @@ static void telemetryTask(void *arg)
         SensorState current;
         char line[UART_TX_SIZE];
         char distanceField[12];
+        char gyroField[12];
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             current = state;
             xSemaphoreGive(stateMutex);
@@ -578,11 +580,19 @@ static void telemetryTask(void *arg)
                 snprintf(distanceField, sizeof(distanceField), "%u",
                          (unsigned)current.distanceCm);
             else strcpy(distanceField, "null");
+            if (current.mpuOk) {
+                /* deg/s to one decimal without floats; 131 counts per deg/s. */
+                unsigned tenths = ((unsigned)abs(current.gyroZ) * 10U + 65U) / 131U;
+                snprintf(gyroField, sizeof(gyroField), "%s%u.%u",
+                         current.gyroZ < 0 && tenths > 0U ? "-" : "",
+                         tenths / 10U, tenths % 10U);
+            } else strcpy(gyroField, "null");
             int n = snprintf(line, sizeof(line),
                              "{\"distance_cm\":%s,\"left_rpm\":%u,"
-                             "\"right_rpm\":%u,\"game_ended\":%s}\n",
+                             "\"right_rpm\":%u,\"gyro_z_dps\":%s,"
+                             "\"game_ended\":%s}\n",
                              distanceField, (unsigned)current.leftRpm,
-                             (unsigned)current.rightRpm,
+                             (unsigned)current.rightRpm, gyroField,
                              current.gameEnded ? "true" : "false");
             if (n > 0 && n < (int)sizeof(line)) uartSend(line, (size_t)n);
         }

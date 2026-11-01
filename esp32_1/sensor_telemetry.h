@@ -37,11 +37,12 @@ void beginSensorTelemetry() {
 #endif
 }
 
-bool validSensorReading(const JsonDocument& doc, const char* key, double maximum) {
+bool validSensorReading(const JsonDocument& doc, const char* key, double maximum,
+                        double minimum = 0) {
   if (!doc[key].isNull() && !doc[key].is<double>() && !doc[key].is<int>()) return false;
   if (doc[key].isNull()) return doc[key].is<JsonVariantConst>();
   const double value = doc[key].as<double>();
-  return std::isfinite(value) && value >= 0 && value <= maximum;
+  return std::isfinite(value) && value >= minimum && value <= maximum;
 }
 
 void acceptSensorLine() {
@@ -51,8 +52,10 @@ void acceptSensorLine() {
       !validSensorReading(next, "distance_cm", 1000) ||
       !validSensorReading(next, "left_rpm", 100000) ||
       !validSensorReading(next, "right_rpm", 100000) ||
+      !validSensorReading(next, "gyro_z_dps", 2000, -2000) ||
       !next["game_ended"].is<bool>()) {
-    Serial.println("Invalid sensor sample: expected distance_cm, left_rpm, right_rpm, game_ended.");
+    Serial.println("Invalid sensor sample: expected distance_cm, left_rpm, right_rpm, "
+                   "gyro_z_dps, game_ended.");
     return;
   }
   // A complete valid sample replaces all readings atomically.
@@ -90,7 +93,7 @@ void appendSensorTelemetry(JsonDocument& sample) {
   if (!sensorMutex) return;
   xSemaphoreTake(sensorMutex, portMAX_DELAY);
   const bool fresh = sensorSeen && millis() - sensorReceivedAt < SENSOR_STALE_MS;
-  for (const char* key : {"distance_cm", "left_rpm", "right_rpm"}) {
+  for (const char* key : {"distance_cm", "left_rpm", "right_rpm", "gyro_z_dps"}) {
     if (fresh) sample[key] = sensorReadings[key];
     else sample[key] = nullptr;
   }
