@@ -47,6 +47,8 @@ bool validSensorReading(const JsonDocument& doc, const char* key, double maximum
 
 void acceptSensorLine() {
   sensorLine[sensorLineLength] = '\0';
+  Serial.print("MCXC received: ");
+  Serial.println(sensorLine);
   JsonDocument next;
   if (deserializeJson(next, sensorLine) ||
       !validSensorReading(next, "distance_cm", 1000) ||
@@ -66,6 +68,7 @@ void acceptSensorLine() {
   sensorReceivedAt = millis();
   sensorSeen = true;
   xSemaphoreGive(sensorMutex);
+  
 }
 
 void pollSensorTelemetry() {
