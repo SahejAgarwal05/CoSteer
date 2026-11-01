@@ -11,19 +11,12 @@ constexpr char ROBOT_TOKEN[] = "replace-with-a-long-random-secret";
 // Allowed: letters, digits, underscores, hyphens (up to 48 characters).
 constexpr char CAR_ID[] = "car-01";
 constexpr char CAR_NAME[] = "Robot car 01";
-// Preliminary test: GPIO18 is also the server's timer-start input.
+// Preliminary test: read this GPIO using INPUT_PULLUP.
 // Leave disconnected for HIGH (1), or connect it to GND for LOW (0).
-constexpr int TEST_INPUT_PIN = 18;
-
-// ESP32-S2-MINI-1: GPIO1/2 are ADC1 inputs; GPIO4 reads SW with a pull-up.
-// Power the joystick from 3V3, not 5 V; VRx/VRy must stay <= 3.3 V.
-constexpr int JOYSTICK_X_PIN = 1;
-constexpr int JOYSTICK_Y_PIN = 2;
-constexpr int JOYSTICK_SW_PIN = 4;
+constexpr int TEST_INPUT_PIN = 27;
 
 // Optional MCX sensor input. Leave RX at -1 to test via USB Serial Monitor.
-// Choose free pins for your board. Do not share the joystick, TEST_INPUT_PIN,
-// or USB Serial pins.
+// Choose free pins for your board. Never share TEST_INPUT_PIN or USB Serial pins.
 // Add these #defines to your existing config.h when ready; do not replace credentials.
 #define SENSOR_UART_RX_PIN -1
 #define SENSOR_UART_TX_PIN -1

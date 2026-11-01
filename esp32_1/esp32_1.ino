@@ -5,7 +5,6 @@
 #include <esp_system.h>
 #include "config.h"
 #include "sensor_telemetry.h"
-#include "joystick.h"
 
 constexpr uint32_t UPDATE_MS = 100;
 constexpr uint32_t MAX_LEASE_MS = 300;
@@ -20,23 +19,6 @@ uint32_t lastWifiAttempt = 0;
 bool syncTimerRunning = false;
 uint32_t syncTimerDeadline = 0;
 int previousTimerSecond = -1;
-uint32_t lastJoystickPrint = 0;
-int previousRightPercent = 0;
-bool previousJoystickPressed = false;
-
-void printJoystick() {
-  const JoystickState joystick = currentJoystick();
-  const uint32_t now = millis();
-  if (joystick.rightPercent == previousRightPercent &&
-      joystick.pressed == previousJoystickPressed &&
-      now - lastJoystickPrint < 1000) return;
-  previousRightPercent = joystick.rightPercent;
-  previousJoystickPressed = joystick.pressed;
-  lastJoystickPrint = now;
-  Serial.printf("Joystick VRx=%d VRy=%d SW=%s right wheel request=%d%%\n",
-                joystick.x, joystick.y, joystick.pressed ? "pressed" : "released",
-                joystick.rightPercent);
-}
 
 void printSyncTimer() {
   if (!syncTimerRunning) return;
@@ -193,7 +175,6 @@ void setup() {
   delay(1000);
   pinMode(TEST_INPUT_PIN, INPUT_PULLUP);
   beginSensorTelemetry();
-  if (!beginJoystick()) Serial.println("Joystick task failed; right wheel request stays STOP.");
   snprintf(bootId, sizeof(bootId), "%08lx%08lx",
            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
   WiFi.mode(WIFI_STA);
@@ -210,7 +191,6 @@ void setup() {
 
 void loop() {
   pollSensorTelemetry();
-  printJoystick();
   const uint32_t now = millis();
   printSyncTimer();
   if (commandDeadline != 0 && static_cast<int32_t>(now - commandDeadline) >= 0) clearUserInput();
