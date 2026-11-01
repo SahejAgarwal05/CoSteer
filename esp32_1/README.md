@@ -4,6 +4,14 @@ Install the Espressif ESP32 board package and ArduinoJson 7. Copy `config.exampl
 
 The ESP32 posts telemetry every 100 ms and receives W/S/STOP commands in the HTTP response. Motor output remains unimplemented. Existing GPIO input and Wi-Fi diagnostics are retained.
 
+## Local joystick
+
+For the **ESP32-S2-MINI-1**, connect joystick **GND to GND**, **5V/VCC to ESP32 3V3**, **VRx to GPIO1**, **VRy to GPIO2**, and **SW to GPIO4**. The label "5V" on a joystick board does not mean its analog outputs are safe for ESP32 inputs at 5 V. Keep VRx and VRy at or below 3.3 V. GPIO1 and GPIO2 are ADC1 inputs. The example pins are in `config.example.h`; copy them into an existing `config.h` without replacing its Wi-Fi credentials. GPIO34 and GPIO35 are digital-only on this module, while GPIO32 is used for flash and is not available on the module header. Check that your carrier board exposes GPIO1, GPIO2, and GPIO4 before wiring.
+
+The joystick task samples both axes and the active-low SW button every 20 ms. VRy requests right-wheel speed from -100% to +100%; its center dead zone requests STOP. Pushing VRy toward its low-value end requests forward motion. Holding SW requests STOP. VRx is read and shown for diagnostics but does not steer a second wheel. The task keeps only the newest sample, so slow network requests cannot queue old joystick movements.
+
+Open Serial Monitor at 115200 baud to see `Joystick VRx=... VRy=... SW=... right wheel request=...` while moving the stick. This is a local request for future motor/UART integration; the current ESP32 code still does not send motor commands to the MCXC or drive a motor pin. The existing website left-wheel control is unchanged.
+
 ## Test sensor data over USB
 
 Open Serial Monitor at 115200 baud and select Newline (or Both NL & CR). Send one complete JSON object per line:
@@ -35,7 +43,7 @@ Complete frames are bounded to 255 bytes. Oversized frames are discarded through
 POST /api/robots/{CAR_ID}/telemetry with Authorization: Bearer <ROBOT_TOKEN>:
 
 ```json
-{"name":"Robot car 01","boot_id":"unique-per-boot","digital_pin":27,"digital_value":1,"distance_cm":25.4,"left_rpm":90,"right_rpm":85.5,"game_ended":false}
+{"name":"Robot car 01","boot_id":"unique-per-boot","digital_pin":18,"digital_value":1,"distance_cm":25.4,"left_rpm":90,"right_rpm":85.5,"game_ended":false}
 ```
 
 The server accepts legacy GPIO-only payloads, as well as sensor-only payloads without the optional digital_pin/digital_value pair. Numeric sensor fields may be absent/null. The response remains {"left":1,"ttl_ms":300,"game_active":true}. GET /api/cars exposes the latest readings and robot end signal.
