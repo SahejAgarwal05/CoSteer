@@ -2,11 +2,11 @@
 
 Install the Espressif ESP32 board package and ArduinoJson 7. Copy `config.example.h` to `config.h` for a new device; keep an existing config.h and its Wi-Fi/server credentials. Upload `esp32_1.ino` with `sensor_telemetry.h` in the same sketch folder.
 
-The ESP32 posts telemetry every 100 ms and receives W/S/STOP commands in the HTTP response. Motor output remains unimplemented. Existing GPIO input and Wi-Fi diagnostics are retained.
+The ESP32 posts telemetry every 100 ms and receives W/S/STOP commands in the HTTP response. A separate Arduino FreeRTOS task exchanges UART packets with the MCXC444, so slow HTTP requests do not hold up the UART link. Existing GPIO input and Wi-Fi diagnostics are retained.
 
 ## Test sensor data over USB
 
-Open Serial Monitor at 115200 baud and select Newline (or Both NL & CR). Send one complete JSON object per line:
+For this USB-only test, set `SENSOR_UART_RX_PIN` to `-1` in `config.h`, then open Serial Monitor at 115200 baud and select Newline (or Both NL & CR). Send one complete JSON object per line:
 
 ```json
 {"distance_cm":25.4,"left_rpm":90,"right_rpm":85.5,"game_ended":false}
@@ -22,11 +22,17 @@ To end the current game, send:
 
 The ESP32 clears its received command, and the next telemetry exchange ends the server session, invalidates the player's token, and returns STOP. Keep the end signal true until the hardware is ready for a new game. Send a complete sample with game_ended false to permit another game. Missing/invalid samples do not reset the ESP32's latched end signal. Before any input, game_ended defaults to false; it is a robot-reported signal, separate from the server's game_active session status.
 
-## Receive samples from the MCX
+## Two-way UART with the MCXC444
 
-Add SENSOR_UART_RX_PIN, SENSOR_UART_TX_PIN, and SENSOR_UART_BAUD defines from config.example.h to config.h. Set RX to a free pin on the actual board. Wire MCX TX to ESP32 RX and connect their grounds, using compatible 3.3 V logic. The MCX must emit the same newline-delimited JSON at the configured baud (default 115200, 8N1). This is a receive-only protocol; an ESP32 TX connection is not needed. USB Serial remains available for diagnostics when UART input is selected. Select the pins to match your hardware; none are assumed by default.
+For the current ESP32-S2-MINI-1 configuration, wire MCXC PTE22 (UART2 TX, J4-5) to ESP32_1 GPIO21 (UART1 RX), and ESP32_1 GPIO17 (UART1 TX) to MCXC PTE23 (UART2 RX, J4-7). Connect grounds. Use 3.3 V signals and 115200 baud, 8N1. The pins are defined in `config.h`; `config.example.h` shows the defaults. USB `Serial` remains for diagnostics.
 
-The MCX must measure distance and calculate RPM from its encoder pulse counts and actual pulses per wheel revolution. Direct ultrasonic/encoder connections to the ESP32 need an acquisition adapter using the actual sensor models and wiring; the JSON receiver itself does not measure sensors.
+Every 50 ms ESP32_1 sends a newline-terminated command such as `C,20,-35\n` to the MCXC. The first number is the laptop player's left-wheel speed and the second is the joystick player's right-wheel speed, each from -100 to 100 percent. W/S currently maps to +20/-20 percent. The Arduino function `setJoystickSpeed(int percent)` is the handoff for the future ESP-NOW receiver; no ESP-NOW code is included here. Until it calls the function, the right wheel stays at zero. Joystick values older than 300 ms are treated as zero. If the browser command lease expires or the MCXC reports game end, both speeds are sent as zero. The MCXC also stops both wheels if it receives no valid command for 250 ms. Board SW3 remains a hold-to-run bench test only until the first valid UART command arrives.
+
+Every 100 ms the MCXC sends a newline-terminated JSON sample containing `distance_cm`, `left_rpm`, `right_rpm`, and `game_ended`. ESP32_1 forwards these fields in its existing HTTP telemetry request. A failed sensor reading is sent as `null`; the dashboard does not invent a zero reading.
+
+The MCXC measures distance and calculates RPM from its Hall pulse counts. Set `PULSES_PER_REV` in the MCXC source to the measured pulses per wheel revolution before trusting the RPM values. The present motor and sensor pin map is provisional and must be checked against the physical modules.
+
+The MCXC currently latches game end until it is rebooted. The USB-only JSON test can clear `game_ended` with a later false sample.
 
 Complete frames are bounded to 255 bytes. Oversized frames are discarded through their newline; malformed frames are ignored without changing the last sample. All three numeric fields and a boolean game_ended are required on serial input. Numeric ranges are 0–1000 cm and 0–100000 RPM.
 
@@ -35,7 +41,7 @@ Complete frames are bounded to 255 bytes. Oversized frames are discarded through
 POST /api/robots/{CAR_ID}/telemetry with Authorization: Bearer <ROBOT_TOKEN>:
 
 ```json
-{"name":"Robot car 01","boot_id":"unique-per-boot","digital_pin":27,"digital_value":1,"distance_cm":25.4,"left_rpm":90,"right_rpm":85.5,"game_ended":false}
+{"name":"Robot car 01","boot_id":"unique-per-boot","digital_pin":18,"digital_value":1,"distance_cm":25.4,"left_rpm":90,"right_rpm":85.5,"game_ended":false}
 ```
 
 The server accepts legacy GPIO-only payloads, as well as sensor-only payloads without the optional digital_pin/digital_value pair. Numeric sensor fields may be absent/null. The response remains {"left":1,"ttl_ms":300,"game_active":true}. GET /api/cars exposes the latest readings and robot end signal.

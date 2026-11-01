@@ -3,6 +3,8 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "config.h"
 #include "sensor_telemetry.h"
 
@@ -10,8 +12,14 @@ constexpr uint32_t UPDATE_MS = 100;
 constexpr uint32_t MAX_LEASE_MS = 300;
 constexpr uint32_t MAX_ROUND_TRIP_MS = 250;
 constexpr uint32_t WIFI_ATTEMPT_MS = 30000;
+constexpr uint32_t UART_COMMAND_MS = 50;
+constexpr uint32_t JOYSTICK_STALE_MS = 300;
+constexpr int BROWSER_SPEED_PERCENT = 20;
+portMUX_TYPE commandMux = portMUX_INITIALIZER_UNLOCKED;
 char bootId[17];
 int userInput = 0;
+int joystickPercent = 0;
+uint32_t joystickAt = 0;
 int previousPinValue = -1;
 uint32_t commandDeadline = 0;
 uint32_t lastPost = 0;
@@ -98,18 +106,65 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   }
 }
 
-// Preliminary test: show received input on USB Serial, without motor outputs.
-void setUserInput(int input) {
-  if (input == userInput) return;
+// ESP-NOW receiver code can call this with a signed wheel speed from -100 to 100.
+void setJoystickSpeed(int percent) {
+  if (percent > 100) percent = 100;
+  if (percent < -100) percent = -100;
+  const uint32_t receivedAt = millis();
+  portENTER_CRITICAL(&commandMux);
+  joystickPercent = percent;
+  joystickAt = receivedAt;
+  portEXIT_CRITICAL(&commandMux);
+}
+
+void setUserInput(int input, uint32_t deadline) {
+  portENTER_CRITICAL(&commandMux);
+  const bool changed = input != userInput;
   userInput = input;
+  commandDeadline = deadline;
+  portEXIT_CRITICAL(&commandMux);
+  if (!changed) return;
   if (input == 1) Serial.println("User input: W (forward)");
   else if (input == -1) Serial.println("User input: S (reverse)");
   else Serial.println("User input: STOP");
 }
 
 void clearUserInput() {
-  commandDeadline = 0;
-  setUserInput(0);
+  setUserInput(0, 0);
+}
+
+// This task keeps the MCXC link moving even while an HTTP request is slow.
+void mcxcUartTask(void *parameter) {
+  uint32_t lastCommand = 0;
+  (void)parameter;
+  for (;;) {
+    pollSensorTelemetry();
+    const uint32_t now = millis();
+    if (now - lastCommand >= UART_COMMAND_MS) {
+      int leftInput, rightSpeed;
+      uint32_t leftDeadline, rightAt;
+      lastCommand = now;
+      portENTER_CRITICAL(&commandMux);
+      leftInput = userInput;
+      leftDeadline = commandDeadline;
+      rightSpeed = joystickPercent;
+      rightAt = joystickAt;
+      portEXIT_CRITICAL(&commandMux);
+
+      const bool browserFresh = leftDeadline != 0 &&
+                                static_cast<int32_t>(now - leftDeadline) < 0;
+      const bool joystickFresh = now - rightAt < JOYSTICK_STALE_MS;
+      const bool gameEnded = sensorGameEndedNow();
+      const int left = browserFresh && !gameEnded ? leftInput * BROWSER_SPEED_PERCENT : 0;
+      const int right = browserFresh && joystickFresh && !gameEnded ? rightSpeed : 0;
+#if SENSOR_UART_RX_PIN >= 0 && SENSOR_UART_TX_PIN >= 0
+      char packet[32];
+      const int length = snprintf(packet, sizeof(packet), "C,%d,%d\n", left, right);
+      if (length > 0 && length < static_cast<int>(sizeof(packet))) Serial1.print(packet);
+#endif
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 void exchange() {
@@ -166,8 +221,7 @@ void exchange() {
       !command["game_active"].as<bool>() || millis() - requestAt >= static_cast<uint32_t>(ttl)) {
     clearUserInput(); return;
   }
-  commandDeadline = requestAt + static_cast<uint32_t>(ttl);
-  setUserInput(input);
+  setUserInput(input, requestAt + static_cast<uint32_t>(ttl));
 }
 
 void setup() {
@@ -175,6 +229,8 @@ void setup() {
   delay(1000);
   pinMode(TEST_INPUT_PIN, INPUT_PULLUP);
   beginSensorTelemetry();
+  if (xTaskCreate(mcxcUartTask, "mcxc_uart", 4096, nullptr, 2, nullptr) != pdPASS)
+    Serial.println("MCXC UART task creation failed.");
   snprintf(bootId, sizeof(bootId), "%08lx%08lx",
            static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
   WiFi.mode(WIFI_STA);
@@ -190,10 +246,13 @@ void setup() {
 }
 
 void loop() {
-  pollSensorTelemetry();
   const uint32_t now = millis();
   printSyncTimer();
-  if (commandDeadline != 0 && static_cast<int32_t>(now - commandDeadline) >= 0) clearUserInput();
+  portENTER_CRITICAL(&commandMux);
+  const uint32_t deadline = commandDeadline;
+  portEXIT_CRITICAL(&commandMux);
+  if (deadline != 0 && static_cast<int32_t>(now - deadline) >= 0) clearUserInput();
+  if (sensorGameEndedNow()) clearUserInput();
   if (WiFi.status() != WL_CONNECTED) {
     clearUserInput();
     syncTimerRunning = false;

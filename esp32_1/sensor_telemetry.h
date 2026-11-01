@@ -1,5 +1,7 @@
 #pragma once
 #include <cmath>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 // Optional overrides in config.h. Without a UART RX pin, USB Serial accepts samples.
 #ifndef SENSOR_UART_RX_PIN
@@ -20,10 +22,11 @@ uint32_t sensorReceivedAt = 0;
 char sensorLine[256];
 size_t sensorLineLength = 0;
 bool sensorLineOverflow = false;
-
-void clearUserInput();
+SemaphoreHandle_t sensorMutex = nullptr;
 
 void beginSensorTelemetry() {
+  sensorMutex = xSemaphoreCreateMutex();
+  if (!sensorMutex) Serial.println("Sensor mutex creation failed.");
 #if SENSOR_UART_RX_PIN >= 0
   Serial1.setRxBufferSize(1024);
   Serial1.begin(SENSOR_UART_BAUD, SERIAL_8N1, SENSOR_UART_RX_PIN, SENSOR_UART_TX_PIN);
@@ -35,7 +38,7 @@ void beginSensorTelemetry() {
 }
 
 bool validSensorReading(const JsonDocument& doc, const char* key, double maximum) {
-  if (!doc[key].isNull() && !doc[key].is<double>()) return false;
+  if (!doc[key].isNull() && !doc[key].is<double>() && !doc[key].is<int>()) return false;
   if (doc[key].isNull()) return doc[key].is<JsonVariantConst>();
   const double value = doc[key].as<double>();
   return std::isfinite(value) && value >= 0 && value <= maximum;
@@ -53,11 +56,13 @@ void acceptSensorLine() {
     return;
   }
   // A complete valid sample replaces all readings atomically.
+  if (!sensorMutex) return;
+  xSemaphoreTake(sensorMutex, portMAX_DELAY);
   sensorReadings = next;
   sensorGameEnded = next["game_ended"].as<bool>();
   sensorReceivedAt = millis();
   sensorSeen = true;
-  if (sensorGameEnded) clearUserInput();
+  xSemaphoreGive(sensorMutex);
 }
 
 void pollSensorTelemetry() {
@@ -82,6 +87,8 @@ void pollSensorTelemetry() {
 }
 
 void appendSensorTelemetry(JsonDocument& sample) {
+  if (!sensorMutex) return;
+  xSemaphoreTake(sensorMutex, portMAX_DELAY);
   const bool fresh = sensorSeen && millis() - sensorReceivedAt < SENSOR_STALE_MS;
   for (const char* key : {"distance_cm", "left_rpm", "right_rpm"}) {
     if (fresh) sample[key] = sensorReadings[key];
@@ -89,4 +96,13 @@ void appendSensorTelemetry(JsonDocument& sample) {
   }
   // Keep the end signal latched through missing/invalid samples; reset explicitly.
   sample["game_ended"] = sensorGameEnded;
+  xSemaphoreGive(sensorMutex);
+}
+
+bool sensorGameEndedNow() {
+  if (!sensorMutex) return true;
+  xSemaphoreTake(sensorMutex, portMAX_DELAY);
+  const bool ended = sensorGameEnded;
+  xSemaphoreGive(sensorMutex);
+  return ended;
 }

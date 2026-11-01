@@ -7,6 +7,9 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "board.h"
 #include "clock_config.h"
 #include "fsl_debug_console.h"
@@ -21,7 +24,9 @@
  * (J1-7/5). PTC5: line (J1-15). PTC6/7: Hall L/R (J1-9/11).
  * PTA12/13: PWM L/R (J1-8/J2-2). PTE20/21: left direction
  * (J4-1/3). PTD2/3: right direction (J2-4/J1-6).
- * PTE30: buzzer (J1-16). PTA4: board SW3. PTE22/23 free for UART.
+ * PTE30: buzzer (J1-16). PTA4: board SW3.
+ * UART2 TX PTE22 (J4-5) -> ESP32_1 RX GPIO21.
+ * UART2 RX PTE23 (J4-7) <- ESP32_1 TX GPIO17. Common ground, 3.3 V.
  */
 #define MPU_SCL 0U
 #define MPU_SDA 1U
@@ -46,19 +51,33 @@
 #define GAME_MS 300000U
 #define SAMPLE_MS 100U
 #define TEST_DUTY 20
+#define UART_BAUD 115200U
+#define UART_TX 22U
+#define UART_RX 23U
+#define COMMAND_TIMEOUT_MS 250U
+#define UART_LINE_SIZE 48U
+#define UART_TX_SIZE 128U
+
+typedef struct { char text[UART_LINE_SIZE]; } CommandLine;
 
 typedef struct {
     uint16_t distanceCm, leftRpm, rightRpm;
     int16_t accelX, accelY, accelZ, gyroZ;
-    bool lineFound, sensorOk, gameEnded, gameStarted;
+    bool lineFound, distanceOk, sensorOk, gameEnded, gameStarted;
     TickType_t startedAt;
 } SensorState;
 typedef enum { EVENT_COLLISION, EVENT_FINISH, EVENT_FAULT } Event;
 
 static QueueHandle_t eventQueue;
+static QueueHandle_t commandQueue;
 static SemaphoreHandle_t stateMutex;
 static SensorState state;
 static volatile uint32_t leftPulses, rightPulses;
+static char uartRxLine[UART_LINE_SIZE];
+static uint8_t uartRxLength;
+static bool uartRxOverflow;
+static char uartTxLine[UART_TX_SIZE];
+static volatile uint8_t uartTxLength, uartTxPosition;
 
 static void output(PORT_Type *port, GPIO_Type *gpio, uint32_t pin)
 {
@@ -264,6 +283,95 @@ void PORTC_PORTD_IRQHandler(void)
     PORTC->ISFR = flags & ((1UL << HALL_L) | (1UL << HALL_R));
 }
 
+/* UART2 follows the lab 3 interrupt example. The ISR only moves bytes. */
+static void uartInit(void)
+{
+    uint32_t busClock, sbr;
+    NVIC_DisableIRQ(UART2_FLEXIO_IRQn);
+    SIM->SCGC4 |= SIM_SCGC4_UART2_MASK;
+    PORTE->PCR[UART_TX] = PORT_PCR_MUX(4);
+    PORTE->PCR[UART_RX] = PORT_PCR_MUX(4);
+    UART2->C2 = 0;
+    busClock = CLOCK_GetBusClkFreq();
+    sbr = (busClock + UART_BAUD * 8U) / (UART_BAUD * 16U);
+    UART2->BDH = (UART2->BDH & ~UART_BDH_SBR_MASK) |
+                 ((sbr >> 8) & UART_BDH_SBR_MASK);
+    UART2->BDL = (uint8_t)sbr;
+    UART2->C1 &= ~(UART_C1_LOOPS_MASK | UART_C1_RSRC_MASK |
+                   UART_C1_PE_MASK | UART_C1_M_MASK);
+    UART2->C2 = UART_C2_TE_MASK | UART_C2_RE_MASK | UART_C2_RIE_MASK;
+    NVIC_SetPriority(UART2_FLEXIO_IRQn, 3);
+    NVIC_ClearPendingIRQ(UART2_FLEXIO_IRQn);
+    NVIC_EnableIRQ(UART2_FLEXIO_IRQn);
+}
+
+void UART2_FLEXIO_IRQHandler(void)
+{
+    BaseType_t wake = pdFALSE;
+    uint8_t status = UART2->S1;
+    if (status & UART_S1_RDRF_MASK) {
+        char c = (char)UART2->D;
+        if (c == '\0' || (status & (UART_S1_OR_MASK | UART_S1_NF_MASK |
+                                     UART_S1_FE_MASK | UART_S1_PF_MASK)))
+            uartRxOverflow = true;
+        if (c == '\n') {
+            if (!uartRxOverflow && uartRxLength > 0U) {
+                CommandLine line;
+                memcpy(line.text, uartRxLine, uartRxLength);
+                line.text[uartRxLength] = '\0';
+                xQueueOverwriteFromISR(commandQueue, &line, &wake);
+            }
+            uartRxLength = 0;
+            uartRxOverflow = false;
+        } else if (c != '\r' && !uartRxOverflow) {
+            if (uartRxLength < UART_LINE_SIZE - 1U)
+                uartRxLine[uartRxLength++] = c;
+            else uartRxOverflow = true;
+        }
+    }
+    if ((status & UART_S1_TDRE_MASK) && (UART2->C2 & UART_C2_TIE_MASK)) {
+        if (uartTxPosition < uartTxLength) UART2->D = uartTxLine[uartTxPosition++];
+        else {
+            UART2->C2 &= ~UART_C2_TIE_MASK;
+            uartTxLength = 0;
+        }
+    }
+    portYIELD_FROM_ISR(wake);
+}
+
+static bool uartSend(const char *text, size_t length)
+{
+    bool accepted = false;
+    if (length == 0U || length > UART_TX_SIZE) return false;
+    taskENTER_CRITICAL();
+    if (uartTxLength == 0U) {
+        memcpy(uartTxLine, text, length);
+        uartTxPosition = 0;
+        uartTxLength = (uint8_t)length;
+        UART2->C2 |= UART_C2_TIE_MASK;
+        accepted = true;
+    }
+    taskEXIT_CRITICAL();
+    return accepted;
+}
+
+/* Command format: C,<left percent>,<right percent>\n. */
+static bool parseCommand(const char *text, int *left, int *right)
+{
+    char *end;
+    long l, r;
+    if (text[0] != 'C' || text[1] != ',') return false;
+    l = strtol(text + 2, &end, 10);
+    if (end == text + 2 || *end != ',') return false;
+    const char *start = end + 1;
+    r = strtol(start, &end, 10);
+    if (end == start || *end != '\0' || l < -100 || l > 100 ||
+        r < -100 || r > 100) return false;
+    *left = (int)l;
+    *right = (int)r;
+    return true;
+}
+
 static void hardwareInit(void)
 {
     SIM->SCGC5 |= SIM_SCGC5_PORTA_MASK | SIM_SCGC5_PORTB_MASK |
@@ -305,14 +413,19 @@ static void sensorTask(void *arg)
     unsigned report = 0;
     TickType_t last = xTaskGetTickCount();
     uint8_t who = 0;
-    bool mpuReady = mpuRead(0x75, &who, 1) && who == 0x68 && mpuWrite(0x6B, 0);
+    bool mpuReady = false;
     (void)arg;
     for (;;) {
         uint32_t l, r;
         bool rangeOk = distance(&sample.distanceCm);
+        if (!mpuReady)
+            mpuReady = mpuRead(0x75, &who, 1) && who == 0x68 &&
+                       mpuWrite(0x6B, 0);
         bool motionOk = mpuReady && readMpu(&sample);
+        if (!motionOk) mpuReady = false;
         bool obstacle = rangeOk && sample.distanceCm <= OBSTACLE_CM;
         sample.lineFound = !(GPIOC->PDIR & (1UL << LINE)); /* Active low. */
+        sample.distanceOk = rangeOk;
         sample.sensorOk = rangeOk && motionOk;
         taskENTER_CRITICAL();
         l = leftPulses; r = rightPulses;
@@ -321,13 +434,15 @@ static void sensorTask(void *arg)
         sample.leftRpm = (uint16_t)(l * 600U / PULSES_PER_REV);
         sample.rightRpm = (uint16_t)(r * 600U / PULSES_PER_REV);
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            sample.gameEnded = state.gameEnded || sample.lineFound;
+            sample.gameEnded = state.gameEnded ||
+                               (state.gameStarted && sample.lineFound);
             sample.gameStarted = state.gameStarted;
             sample.startedAt = state.startedAt;
             state = sample;
             xSemaphoreGive(stateMutex);
         }
-        if (sample.lineFound && !oldFinish) {
+        bool finishNow = sample.gameStarted && sample.lineFound;
+        if (finishNow && !oldFinish) {
             Event e = EVENT_FINISH;
             xQueueSend(eventQueue, &e, 0);
         } else if (obstacle && !oldObstacle) {
@@ -340,7 +455,7 @@ static void sensorTask(void *arg)
         }
         oldObstacle = obstacle;
         oldFault = !sample.sensorOk;
-        oldFinish = sample.lineFound;
+        oldFinish = finishNow;
         if (++report == 10U) {
             report = 0;
             PRINTF("sensor ok=%d distance=%d cm line=%d Hall RPM L=%d R=%d gyroZ=%d\r\n",
@@ -353,13 +468,27 @@ static void sensorTask(void *arg)
 
 static void motorTask(void *arg)
 {
+    bool uartSeen = false;
+    TickType_t commandAt = 0;
+    int leftCommand = 0, rightCommand = 0;
     (void)arg;
     for (;;) {
+        CommandLine line;
         SensorState current;
         bool pressed = !(GPIOA->PDIR & (1UL << BUTTON));
         bool valid = false;
+        bool fresh;
+        if (xQueueReceive(commandQueue, &line, 0) == pdTRUE &&
+            parseCommand(line.text, &leftCommand, &rightCommand)) {
+            uartSeen = true;
+            commandAt = xTaskGetTickCount();
+        }
+        fresh = uartSeen && xTaskGetTickCount() - commandAt <
+                             pdMS_TO_TICKS(COMMAND_TIMEOUT_MS);
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            if (pressed && state.sensorOk && !state.gameEnded && !state.gameStarted) {
+            if (((fresh && (leftCommand != 0 || rightCommand != 0)) ||
+                 (!uartSeen && pressed)) && state.sensorOk &&
+                !state.gameEnded && !state.gameStarted) {
                 state.gameStarted = true;
                 state.startedAt = xTaskGetTickCount();
             }
@@ -370,11 +499,16 @@ static void motorTask(void *arg)
             valid = true;
             xSemaphoreGive(stateMutex);
         }
-        /* Hold board SW3 for a low-speed test. Future UART commands replace it. */
-        if (valid && pressed && current.gameStarted && !current.gameEnded &&
+        /* SW3 remains a bench test until the first valid UART command arrives. */
+        if (valid && current.gameStarted && !current.gameEnded &&
             current.sensorOk && current.distanceCm > OBSTACLE_CM) {
-            wheel(true, TEST_DUTY);
-            wheel(false, TEST_DUTY);
+            if (fresh) {
+                wheel(true, leftCommand);
+                wheel(false, rightCommand);
+            } else if (!uartSeen && pressed) {
+                wheel(true, TEST_DUTY);
+                wheel(false, TEST_DUTY);
+            } else stopMotors();
         } else stopMotors();
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -411,6 +545,33 @@ static void feedbackTask(void *arg)
     }
 }
 
+static void telemetryTask(void *arg)
+{
+    TickType_t last = xTaskGetTickCount();
+    (void)arg;
+    for (;;) {
+        SensorState current;
+        char line[UART_TX_SIZE];
+        char distanceField[12];
+        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            current = state;
+            xSemaphoreGive(stateMutex);
+            if (current.distanceOk)
+                snprintf(distanceField, sizeof(distanceField), "%u",
+                         (unsigned)current.distanceCm);
+            else strcpy(distanceField, "null");
+            int n = snprintf(line, sizeof(line),
+                             "{\"distance_cm\":%s,\"left_rpm\":%u,"
+                             "\"right_rpm\":%u,\"game_ended\":%s}\n",
+                             distanceField, (unsigned)current.leftRpm,
+                             (unsigned)current.rightRpm,
+                             current.gameEnded ? "true" : "false");
+            if (n > 0 && n < (int)sizeof(line)) uartSend(line, (size_t)n);
+        }
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
+    }
+}
+
 int main(void)
 {
     BOARD_InitBootPins();
@@ -421,17 +582,21 @@ int main(void)
 #endif
     hardwareInit();
     eventQueue = xQueueCreate(8, sizeof(Event));
+    commandQueue = xQueueCreate(1, sizeof(CommandLine));
     stateMutex = xSemaphoreCreateMutex();
-    if (eventQueue == NULL || stateMutex == NULL ||
+    if (eventQueue == NULL || commandQueue == NULL || stateMutex == NULL ||
         xTaskCreate(sensorTask, "sensors", configMINIMAL_STACK_SIZE + 200,
                     NULL, 1, NULL) != pdPASS ||
         xTaskCreate(motorTask, "motors", configMINIMAL_STACK_SIZE + 100,
                     NULL, 2, NULL) != pdPASS ||
         xTaskCreate(feedbackTask, "feedback", configMINIMAL_STACK_SIZE + 100,
-                    NULL, 2, NULL) != pdPASS) {
+                    NULL, 2, NULL) != pdPASS ||
+        xTaskCreate(telemetryTask, "uart_tx", configMINIMAL_STACK_SIZE + 200,
+                    NULL, 1, NULL) != pdPASS) {
         stopMotors(); led(true, false);
         for (;;) { }
     }
+    uartInit();
     vTaskStartScheduler();
     stopMotors();
     for (;;) { }
