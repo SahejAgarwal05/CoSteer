@@ -256,6 +256,18 @@ static bool readMpu(SensorState *sample)
     return true;
 }
 
+static bool mpuInit(void)
+{
+    uint8_t who = 0;
+    /* 0x68 MPU6050, 0x70 MPU6500, 0x71/0x73 MPU9250/9255, 0x72/0x98 clones. */
+    bool ok = mpuRead(0x75, &who, 1) &&
+              (who == 0x68 || who == 0x70 || who == 0x71 || who == 0x72 ||
+               who == 0x73 || who == 0x98) &&
+              mpuWrite(0x6B, 0);
+    PRINTF("MPU who=0x%02x ready=%d\r\n", who, ok);
+    return ok;
+}
+
 static bool distance(uint16_t *cm)
 {
     uint16_t start, pulse;
@@ -392,8 +404,9 @@ static void hardwareInit(void)
     output(PORTD, GPIOD, GREEN);
     led(false, false);
     buzzer(false);
-    PORTB->PCR[MPU_SCL] = PORT_PCR_MUX(1);
-    PORTB->PCR[MPU_SDA] = PORT_PCR_MUX(1);
+    /* Internal pull-ups back up any module pull-ups. */
+    PORTB->PCR[MPU_SCL] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PORTB->PCR[MPU_SDA] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
     i2cRelease(MPU_SCL);
     i2cRelease(MPU_SDA);
     timersInit();
@@ -412,15 +425,13 @@ static void sensorTask(void *arg)
     bool oldObstacle = false, oldFault = false, oldFinish = false;
     unsigned report = 0;
     TickType_t last = xTaskGetTickCount();
-    uint8_t who = 0;
     bool mpuReady = false;
     (void)arg;
     for (;;) {
         uint32_t l, r;
         bool rangeOk = distance(&sample.distanceCm);
-        if (!mpuReady)
-            mpuReady = mpuRead(0x75, &who, 1) && who == 0x68 &&
-                       mpuWrite(0x6B, 0);
+        /* Retry about once a second so the debug print does not flood. */
+        if (!mpuReady && report == 0U) mpuReady = mpuInit();
         bool motionOk = mpuReady && readMpu(&sample);
         if (!motionOk) mpuReady = false;
         bool obstacle = rangeOk && sample.distanceCm <= OBSTACLE_CM;
@@ -458,9 +469,16 @@ static void sensorTask(void *arg)
         oldFinish = finishNow;
         if (++report == 10U) {
             report = 0;
-            PRINTF("sensor ok=%d distance=%d cm line=%d Hall RPM L=%d R=%d gyroZ=%d\r\n",
-                   sample.sensorOk, sample.distanceCm, sample.lineFound,
-                   sample.leftRpm, sample.rightRpm, sample.gyroZ);
+            /* PRINTF shows negative %d as unsigned and lacks %f, so print
+             * the sign by hand. 131 counts per deg/s at the default range. */
+            uint32_t tenths = ((uint32_t)abs(sample.gyroZ) * 10U + 65U) / 131U;
+            bool saturated = sample.gyroZ >= 32767 || sample.gyroZ <= -32767;
+            PRINTF("sensor ok=%d range=%d mpu=%d distance=%d cm line=%d "
+                   "Hall RPM L=%d R=%d gyroZ=%s%u.%u deg/s%s\r\n",
+                   sample.sensorOk, rangeOk, motionOk, sample.distanceCm,
+                   sample.lineFound, sample.leftRpm, sample.rightRpm,
+                   sample.gyroZ < 0 && tenths > 0U ? "-" : "", tenths / 10U, tenths % 10U,
+                   saturated ? " (max)" : "");
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
     }
