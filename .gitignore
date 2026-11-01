@@ -9,9 +9,7 @@ __pycache__/
 /.mcuxpressoide_packages_support/
 RemoteSystemsTempFiles/
 
-# MCUXpresso build outputs
-**/Debug/
-**/Release/
+
 
 # Build artifacts
 *.axf
