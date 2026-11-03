@@ -2,9 +2,11 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <esp_now.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <cstring>
 #include "config.h"
 #include "sensor_telemetry.h"
 
@@ -14,8 +16,18 @@ constexpr uint32_t MAX_ROUND_TRIP_MS = 250;
 constexpr uint32_t WIFI_ATTEMPT_MS = 30000;
 constexpr uint32_t UART_COMMAND_MS = 50;
 constexpr uint32_t JOYSTICK_STALE_MS = 300;
+constexpr uint32_t ESPNOW_RETRY_MS = 5000;
 constexpr int BROWSER_SPEED_PERCENT = 20;
 portMUX_TYPE commandMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE joystickPacketMux = portMUX_INITIALIZER_UNLOCKED;
+char joystickPacket[48];
+uint32_t joystickPacketAt = 0;
+bool joystickPacketPending = false;
+bool espNowReady = false;
+uint32_t lastEspNowAttempt = 0;
+uint32_t lastJoystickSequence = 0;
+uint32_t lastJoystickAcceptedAt = 0;
+bool haveJoystickSequence = false;
 char bootId[17];
 int userInput = 0;
 int joystickPercent = 0;
@@ -106,7 +118,7 @@ void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   }
 }
 
-// ESP-NOW receiver code can call this with a signed wheel speed from -100 to 100.
+// Keep only the newest right-wheel speed; the UART task applies its timeout.
 void setJoystickSpeed(int percent) {
   if (percent > 100) percent = 100;
   if (percent < -100) percent = -100;
@@ -115,6 +127,70 @@ void setJoystickSpeed(int percent) {
   joystickPercent = percent;
   joystickAt = receivedAt;
   portEXIT_CRITICAL(&commandMux);
+}
+
+// The Wi-Fi callback only copies the newest packet. Parsing runs in the UART task.
+void onJoystickPacket(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
+  (void)info;
+  if (data == nullptr || length < 12 || length >= static_cast<int>(sizeof(joystickPacket)) ||
+      data[0] != 'J' || data[1] != ',' || data[length - 1] != '\n') return;
+  portENTER_CRITICAL(&joystickPacketMux);
+  memcpy(joystickPacket, data, length);
+  joystickPacket[length] = '\0';
+  joystickPacketAt = millis();
+  joystickPacketPending = true;
+  portEXIT_CRITICAL(&joystickPacketMux);
+}
+
+void pollJoystickPacket() {
+  char packet[sizeof(joystickPacket)];
+  uint32_t receivedAt;
+  portENTER_CRITICAL(&joystickPacketMux);
+  const bool pending = joystickPacketPending;
+  if (pending) {
+    memcpy(packet, joystickPacket, sizeof(packet));
+    receivedAt = joystickPacketAt;
+    joystickPacketPending = false;
+  }
+  portEXIT_CRITICAL(&joystickPacketMux);
+  if (!pending || millis() - receivedAt >= JOYSTICK_STALE_MS) return;
+
+  unsigned long sequence;
+  int x, y, sw, right, used = 0;
+  if (sscanf(packet, "J,%lu,%d,%d,%d,%d%n", &sequence, &x, &y, &sw, &right, &used) != 5 ||
+      used <= 0 || packet[used] != '\n' || packet[used + 1] != '\0' ||
+      x < 0 || x > 4095 || y < 0 || y > 4095 ||
+      (sw != 0 && sw != 1) || right < -100 || right > 100 ||
+      (sw == 1 && right != 0)) return;
+
+  const uint32_t now = millis();
+  const uint32_t nextSequence = static_cast<uint32_t>(sequence);
+  if (haveJoystickSequence && now - lastJoystickAcceptedAt < JOYSTICK_STALE_MS &&
+      static_cast<int32_t>(nextSequence - lastJoystickSequence) <= 0) return;
+  lastJoystickSequence = nextSequence;
+  lastJoystickAcceptedAt = now;
+  haveJoystickSequence = true;
+  setJoystickSpeed(right);
+  static uint32_t lastLog = 0;
+  if (now - lastLog >= 1000) {
+    lastLog = now;
+    Serial.printf("ESP-NOW joystick: X=%d Y=%d SW=%d right=%d\n", x, y, sw, right);
+  }
+}
+
+bool startJoystickEspNow() {
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW initialization failed.");
+    return false;
+  }
+  if (esp_now_register_recv_cb(onJoystickPacket) != ESP_OK) {
+    esp_now_deinit();
+    Serial.println("ESP-NOW receiver registration failed.");
+    return false;
+  }
+  Serial.printf("ESP-NOW joystick receiver ready on channel %ld\n",
+                static_cast<long>(WiFi.channel()));
+  return true;
 }
 
 void setUserInput(int input, uint32_t deadline) {
@@ -138,6 +214,7 @@ void mcxcUartTask(void *parameter) {
   uint32_t lastCommand = 0;
   (void)parameter;
   for (;;) {
+    pollJoystickPacket();
     pollSensorTelemetry();
     const uint32_t now = millis();
     if (now - lastCommand >= UART_COMMAND_MS) {
@@ -254,6 +331,11 @@ void loop() {
   if (deadline != 0 && static_cast<int32_t>(now - deadline) >= 0) clearUserInput();
   if (sensorGameEndedNow()) clearUserInput();
   if (WiFi.status() != WL_CONNECTED) {
+    if (espNowReady) {
+      esp_now_deinit();
+      espNowReady = false;
+      Serial.println("ESP-NOW receiver stopped after Wi-Fi loss.");
+    }
     clearUserInput();
     syncTimerRunning = false;
     previousTimerSecond = -1;
@@ -266,6 +348,10 @@ void loop() {
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     }
   } else if (now - lastPost >= UPDATE_MS) {
+    if (!espNowReady && (lastEspNowAttempt == 0 || now - lastEspNowAttempt >= ESPNOW_RETRY_MS)) {
+      lastEspNowAttempt = now;
+      espNowReady = startJoystickEspNow();
+    }
     lastWifiAttempt = now;
     lastPost = now;
     exchange();
