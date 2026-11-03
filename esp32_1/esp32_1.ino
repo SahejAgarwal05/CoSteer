@@ -245,6 +245,9 @@ void mcxcUartTask(void *parameter) {
 }
 
 void exchange() {
+  static bool failureLogged = false;
+  static int lastFailureStatus = 0;
+  static bool lastWasSlow = false;
   const int pinValue = digitalRead(TEST_INPUT_PIN);
   if (pinValue != previousPinValue) {
     Serial.printf("GPIO %d: %d\n", TEST_INPUT_PIN, pinValue);
@@ -278,13 +281,21 @@ void exchange() {
   http.end();
   if (status != HTTP_CODE_OK || elapsed > MAX_ROUND_TRIP_MS) {
     clearUserInput();
-    Serial.printf("Telemetry failed: HTTP=%d elapsed=%lu ms URL=%s\n",
-                  status, static_cast<unsigned long>(elapsed), url.c_str());
-    if (status < 0) Serial.printf("Transport error: %s\n", HTTPClient::errorToString(status).c_str());
-    else if (status == 401) Serial.println("Server rejected ROBOT_TOKEN; it must match the server token.");
-    else if (status == HTTP_CODE_OK) Serial.println("Server replied, but exceeded the 250 ms command deadline.");
+    const bool wasSlow = status == HTTP_CODE_OK;
+    if (!failureLogged || status != lastFailureStatus || wasSlow != lastWasSlow) {
+      Serial.printf("Telemetry failed: HTTP=%d elapsed=%lu ms URL=%s\n",
+                    status, static_cast<unsigned long>(elapsed), url.c_str());
+      if (status < 0) Serial.printf("Transport error: %s\n", HTTPClient::errorToString(status).c_str());
+      else if (status == 401) Serial.println("Server rejected ROBOT_TOKEN; it must match the server token.");
+      else if (wasSlow) Serial.println("Server replied, but exceeded the 250 ms command deadline.");
+    }
+    failureLogged = true;
+    lastFailureStatus = status;
+    lastWasSlow = wasSlow;
     return;
   }
+  if (failureLogged) Serial.println("Telemetry restored.");
+  failureLogged = false;
 
   JsonDocument command;
   if (deserializeJson(command, response) || !command["left"].is<int>() ||
