@@ -1,7 +1,8 @@
 /* MCXC444 sensor and actuator bring-up.
  * Wiring assumes 3.3 V logic. Divide a 5 V ultrasonic ECHO to 3.3 V.
  * Use external 3.3 V pull-ups for MPU6050 SDA/SCL. Power motors separately.
- * Motors need a driver with two direction inputs and one PWM enable per wheel.
+ * Motors need a driver with two direction inputs per wheel. With enable pins
+ * tied to 5 V, leave the MCXC PWM outputs disconnected from those pins.
  * Tie a driver STBY pin high if present. Use an active buzzer via a transistor.
  * Check the actual modules and wiring before flashing. MPU6050 AD0 is LOW.
  */
@@ -22,7 +23,8 @@
 
 /* PTB0/1: I2C SCL/SDA (J4-2/4). PTC4/0: ultrasonic TRIG/ECHO
  * (J1-7/5). PTC5: line (J1-15). PTC6/7: Hall L/R (J1-9/11).
- * PTA12/13: PWM L/R (J1-8/J2-2). PTE20/21: left direction
+ * PTA12/13: PWM L/R (J1-8/J2-2; unused if enable is tied high).
+ * PTE20/21: left direction
  * (J4-1/3). PTD2/3: right direction (J2-4/J1-6).
  * PTE30: buzzer (J1-16). PTA4: board SW3.
  * UART2 TX PTE22 (J4-5) -> ESP32_1 RX GPIO21.
@@ -55,10 +57,10 @@
 #define UART_TX 22U
 #define UART_RX 23U
 #define COMMAND_TIMEOUT_MS 250U
-#define UART_LINE_SIZE 48U
+#define MOTOR_COMMAND_FLAG 0x80U
 #define UART_TX_SIZE 128U
 
-typedef struct { char text[UART_LINE_SIZE]; } CommandLine;
+typedef struct { int8_t left, right; } MotorCommand;
 
 typedef struct {
     uint16_t distanceCm, leftRpm, rightRpm;
@@ -73,9 +75,6 @@ static QueueHandle_t commandQueue;
 static SemaphoreHandle_t stateMutex;
 static SensorState state;
 static volatile uint32_t leftPulses, rightPulses;
-static char uartRxLine[UART_LINE_SIZE];
-static uint8_t uartRxLength;
-static bool uartRxOverflow;
 static char uartTxLine[UART_TX_SIZE];
 static volatile uint8_t uartTxLength, uartTxPosition;
 
@@ -322,23 +321,19 @@ void UART2_FLEXIO_IRQHandler(void)
     BaseType_t wake = pdFALSE;
     uint8_t status = UART2->S1;
     if (status & UART_S1_RDRF_MASK) {
-        char c = (char)UART2->D;
-        if (c == '\0' || (status & (UART_S1_OR_MASK | UART_S1_NF_MASK |
-                                     UART_S1_FE_MASK | UART_S1_PF_MASK)))
-            uartRxOverflow = true;
-        if (c == '\n') {
-            if (!uartRxOverflow && uartRxLength > 0U) {
-                CommandLine line;
-                memcpy(line.text, uartRxLine, uartRxLength);
-                line.text[uartRxLength] = '\0';
-                xQueueOverwriteFromISR(commandQueue, &line, &wake);
+        uint8_t byte = UART2->D;
+        if (!(status & (UART_S1_OR_MASK | UART_S1_NF_MASK |
+                        UART_S1_FE_MASK | UART_S1_PF_MASK)) &&
+            (byte & 0xF0U) == MOTOR_COMMAND_FLAG) {
+            uint8_t left = (byte >> 2) & 3U;
+            uint8_t right = byte & 3U;
+            if (left <= 2U && right <= 2U) {
+                MotorCommand command = {
+                    left == 2U ? -1 : (int8_t)left,
+                    right == 2U ? -1 : (int8_t)right
+                };
+                xQueueOverwriteFromISR(commandQueue, &command, &wake);
             }
-            uartRxLength = 0;
-            uartRxOverflow = false;
-        } else if (c != '\r' && !uartRxOverflow) {
-            if (uartRxLength < UART_LINE_SIZE - 1U)
-                uartRxLine[uartRxLength++] = c;
-            else uartRxOverflow = true;
         }
     }
     if ((status & UART_S1_TDRE_MASK) && (UART2->C2 & UART_C2_TIE_MASK)) {
@@ -365,23 +360,6 @@ static bool uartSend(const char *text, size_t length)
     }
     taskEXIT_CRITICAL();
     return accepted;
-}
-
-/* Command format: C,<left percent>,<right percent>\n. */
-static bool parseCommand(const char *text, int *left, int *right)
-{
-    char *end;
-    long l, r;
-    if (text[0] != 'C' || text[1] != ',') return false;
-    l = strtol(text + 2, &end, 10);
-    if (end == text + 2 || *end != ',') return false;
-    const char *start = end + 1;
-    r = strtol(start, &end, 10);
-    if (end == start || *end != '\0' || l < -100 || l > 100 ||
-        r < -100 || r > 100) return false;
-    *left = (int)l;
-    *right = (int)r;
-    return true;
 }
 
 static void hardwareInit(void)
@@ -492,13 +470,14 @@ static void motorTask(void *arg)
     int leftCommand = 0, rightCommand = 0;
     (void)arg;
     for (;;) {
-        CommandLine line;
+        MotorCommand command;
         SensorState current;
         bool pressed = !(GPIOA->PDIR & (1UL << BUTTON));
         bool valid = false;
         bool fresh;
-        if (xQueueReceive(commandQueue, &line, 0) == pdTRUE &&
-            parseCommand(line.text, &leftCommand, &rightCommand)) {
+        if (xQueueReceive(commandQueue, &command, 0) == pdTRUE) {
+            leftCommand = command.left * 100;
+            rightCommand = command.right * 100;
             uartSeen = true;
             commandAt = xTaskGetTickCount();
         }
@@ -610,7 +589,7 @@ int main(void)
 #endif
     hardwareInit();
     eventQueue = xQueueCreate(8, sizeof(Event));
-    commandQueue = xQueueCreate(1, sizeof(CommandLine));
+    commandQueue = xQueueCreate(1, sizeof(MotorCommand));
     stateMutex = xSemaphoreCreateMutex();
     if (eventQueue == NULL || commandQueue == NULL || stateMutex == NULL ||
         xTaskCreate(sensorTask, "sensors", configMINIMAL_STACK_SIZE + 200,

@@ -17,7 +17,7 @@ constexpr uint32_t WIFI_ATTEMPT_MS = 30000;
 constexpr uint32_t UART_COMMAND_MS = 50;
 constexpr uint32_t JOYSTICK_STALE_MS = 300;
 constexpr uint32_t ESPNOW_RETRY_MS = 5000;
-constexpr int BROWSER_SPEED_PERCENT = 20;
+constexpr uint8_t MOTOR_COMMAND_FLAG = 0x80;
 portMUX_TYPE commandMux = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE joystickPacketMux = portMUX_INITIALIZER_UNLOCKED;
 char joystickPacket[48];
@@ -209,6 +209,11 @@ void clearUserInput() {
   setUserInput(0, 0);
 }
 
+// Two bits per wheel: 0=stop, 1=forward, 2=reverse.
+uint8_t motorDirection(int value) {
+  return value > 0 ? 1 : value < 0 ? 2 : 0;
+}
+
 // This task keeps the MCXC link moving even while an HTTP request is slow.
 void mcxcUartTask(void *parameter) {
   uint32_t lastCommand = 0;
@@ -232,12 +237,12 @@ void mcxcUartTask(void *parameter) {
                                 static_cast<int32_t>(now - leftDeadline) < 0;
       const bool joystickFresh = now - rightAt < JOYSTICK_STALE_MS;
       const bool gameEnded = sensorGameEndedNow();
-      const int left = browserFresh && !gameEnded ? leftInput * BROWSER_SPEED_PERCENT : 0;
+      const int left = browserFresh && !gameEnded ? leftInput : 0;
       const int right = browserFresh && joystickFresh && !gameEnded ? rightSpeed : 0;
 #if SENSOR_UART_RX_PIN >= 0 && SENSOR_UART_TX_PIN >= 0
-      char packet[32];
-      const int length = snprintf(packet, sizeof(packet), "C,%d,%d\n", left, right);
-      if (length > 0 && length < static_cast<int>(sizeof(packet))) Serial1.print(packet);
+      const uint8_t command = MOTOR_COMMAND_FLAG |
+                              (motorDirection(left) << 2) | motorDirection(right);
+      Serial1.write(command);
 #endif
     }
     vTaskDelay(pdMS_TO_TICKS(5));
