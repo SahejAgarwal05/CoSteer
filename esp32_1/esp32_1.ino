@@ -174,7 +174,9 @@ void pollJoystickPacket() {
   static uint32_t lastLog = 0;
   if (now - lastLog >= 1000) {
     lastLog = now;
-    Serial.printf("ESP-NOW joystick: X=%d Y=%d SW=%d right=%d\n", x, y, sw, right);
+    const char* direction = right > 0 ? "forward" : right < 0 ? "backward" : "stop";
+    Serial.printf("ESP2 joystick: %s switch:%s right=%d\n",
+                  direction, sw == 1 ? "on" : "off", right);
   }
 }
 

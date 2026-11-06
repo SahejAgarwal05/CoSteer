@@ -47,8 +47,6 @@ bool validSensorReading(const JsonDocument& doc, const char* key, double maximum
 
 void acceptSensorLine() {
   sensorLine[sensorLineLength] = '\0';
-  Serial.print("MCXC received: ");
-  Serial.println(sensorLine);
   JsonDocument next;
   if (deserializeJson(next, sensorLine) ||
       !validSensorReading(next, "distance_cm", 1000) ||
@@ -60,6 +58,17 @@ void acceptSensorLine() {
                    "gyro_z_dps, game_ended.");
     return;
   }
+  Serial.print("Received from MCXC: distancecm=");
+  serializeJson(next["distance_cm"], Serial);
+  Serial.print(", leftrpm=");
+  serializeJson(next["left_rpm"], Serial);
+  Serial.print(", rightrpm=");
+  serializeJson(next["right_rpm"], Serial);
+  Serial.print(", gyrozdps=");
+  serializeJson(next["gyro_z_dps"], Serial);
+  Serial.print(", line=");
+  serializeJson(next["game_ended"], Serial);
+  Serial.println();
   // A complete valid sample replaces all readings atomically.
   if (!sensorMutex) return;
   xSemaphoreTake(sensorMutex, portMAX_DELAY);

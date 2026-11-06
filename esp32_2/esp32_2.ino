@@ -127,8 +127,9 @@ void loop() {
     }
     if (now - lastPrint >= PRINT_MS) {
       lastPrint = now;
-      Serial.printf("X=%d Y=%d SW=%d right=%d Wi-Fi=%s channel=%ld\n",
-                    x, y, pressed ? 1 : 0, rightSpeed,
+      const char* direction = rightSpeed > 0 ? "forward" : rightSpeed < 0 ? "backward" : "stop";
+      Serial.printf("ESP2 joystick: %s switch:%s right=%d Wi-Fi=%s channel=%ld\n",
+                    direction, pressed ? "on" : "off", rightSpeed,
                     WiFi.status() == WL_CONNECTED ? "connected" : "offline",
                     WiFi.status() == WL_CONNECTED ? static_cast<long>(WiFi.channel()) : 0L);
     }
