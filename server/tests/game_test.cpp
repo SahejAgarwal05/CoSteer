@@ -120,14 +120,15 @@ int main() {
     Game sensors;
     json sensor = {{"name", "Sensor car"}, {"boot_id", "s1"},
                    {"distance_cm", 12.5}, {"displacement_cm", 141.4}, {"bearing_deg", 90.5},
-                   {"displacement_bearing_deg", 0}, {"game_ended", false}};
+                   {"displacement_bearing_deg", 0}, {"collided", true}, {"collision_count", 3},
+                   {"game_ended", false}};
     sensors.telemetry("s", sensor, t);
     auto sensorToken = sensors.start("s", t)["session_token"].get<std::string>();
     sensors.control("s", sensorToken, {{"left", 1}, {"seq", 0}}, t);
     auto before = sensors.list(t);
     for (const auto& key : {"distance_cm", "displacement_cm", "bearing_deg",
                             "displacement_bearing_deg"}) {
-        for (const json& invalid : {json(-1), json("12"), json(true), json(10000001)}) {
+        for (const json& invalid : {json(-10000001), json("12"), json(true), json(10000001)}) {
             auto badSensor = sensor; badSensor[key] = invalid;
             fails(400, [&] { sensors.telemetry("s", badSensor, t + 10ms); });
             assert(sensors.list(t) == before);
@@ -140,16 +141,44 @@ int main() {
     assert(endedReply["left"] == 0 && endedReply["ttl_ms"] == 0 && !endedReply["game_active"]);
     auto sensorView = sensors.list(t + 20ms)["cars"][0];
     assert(sensorView["distance_cm"] == 12.5 && sensorView["displacement_cm"] == 141.4);
+    assert(sensorView["collided"] == true && sensorView["collision_count"] == 3);
+    for (const json& invalid : {json(1), json("yes")}) {
+        auto badCollided = sensor; badCollided["collided"] = invalid;
+        fails(400, [&] { sensors.telemetry("s", badCollided, t + 10ms); });
+    }
+    for (const json& invalid : {json(-1), json(2.5), json("3"), json(true), json(1000001)}) {
+        auto badCount = sensor; badCount["collision_count"] = invalid;
+        fails(400, [&] { sensors.telemetry("s", badCount, t + 10ms); });
+    }
     assert(sensorView["bearing_deg"] == 90.5 && sensorView["displacement_bearing_deg"] == 0);
     assert(sensorView["game_ended"] == true);
-    auto pastNorth = sensor; pastNorth["bearing_deg"] = 360.1;
-    fails(400, [&] { sensors.telemetry("s", pastNorth, t + 10ms); });
+    auto pastHalfTurn = sensor; pastHalfTurn["bearing_deg"] = 180.1;
+    fails(400, [&] { sensors.telemetry("s", pastHalfTurn, t + 10ms); });
+    auto pastSide = sensor; pastSide["displacement_bearing_deg"] = 90.1;
+    fails(400, [&] { sensors.telemetry("s", pastSide, t + 10ms); });
+    // The ultrasonic distance can never be negative, even slightly.
+    for (double negative : {-1.0, -0.1}) {
+        auto negativeRange = sensor; negativeRange["distance_cm"] = negative;
+        fails(400, [&] { sensors.telemetry("s", negativeRange, t + 10ms); });
+    }
+    // Behind the start and turned left: negative displacement and bearings.
+    auto behind = sensor; behind["displacement_cm"] = -50.5;
+    behind["bearing_deg"] = -90.5; behind["displacement_bearing_deg"] = -90;
+    sensors.telemetry("s", behind, t + 20ms);
+    auto behindView = sensors.list(t + 20ms)["cars"][0];
+    assert(behindView["displacement_cm"] == -50.5 && behindView["bearing_deg"] == -90.5);
+    // Recovered from the collision: collided clears, the count stays.
+    auto recovered = sensor; recovered["collided"] = false;
+    sensors.telemetry("s", recovered, t + 20ms);
+    auto recoveredView = sensors.list(t + 20ms)["cars"][0];
+    assert(recoveredView["collided"] == false && recoveredView["collision_count"] == 3);
     assert(sensorView["digital_pin"].is_null() && !sensorView["available"]);
     fails(403, [&] { sensors.control("s", sensorToken, {{"left", 1}, {"seq", 1}}, t + 20ms); });
     fails(409, [&] { sensors.start("s", t + 20ms); });
-    sensor["game_ended"] = false; sensor["distance_cm"] = nullptr;
+    sensor["game_ended"] = false; sensor["distance_cm"] = nullptr; sensor["displacement_cm"] = nullptr;
     sensors.telemetry("s", sensor, t + 30ms);
-    assert(sensors.list(t + 30ms)["cars"][0]["distance_cm"].is_null());
+    auto nullView = sensors.list(t + 30ms)["cars"][0];
+    assert(nullView["distance_cm"].is_null() && nullView["displacement_cm"].is_null());
     sensors.start("s", t + 30ms);
     std::cout << "Game state tests passed\n";
 }

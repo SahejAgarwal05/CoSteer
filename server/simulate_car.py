@@ -33,9 +33,12 @@ try:
         sample = {"name": "Demo car (simulation)", "boot_id": boot_id,
                   "digital_pin": 27, "digital_value": int(started) % 2,
                   "distance_cm": round(50 + 30 * math.sin(started), 1),
-                  "displacement_cm": round(100 + 50 * math.sin(started / 5), 1),
-                  "bearing_deg": round((started * 20) % 360, 1),
-                  "displacement_bearing_deg": round((started * 5) % 360, 1),
+                  "displacement_cm": round(100 * math.sin(started / 5), 1),
+                  "bearing_deg": round((started * 20 + 180) % 360 - 180, 1),
+                  "displacement_bearing_deg": round(80 * math.sin(started / 7), 1),
+                  # A 2 s collision every 20 s.
+                  "collided": started % 20 < 2,
+                  "collision_count": int(started // 20),
                   "game_ended": game_ended}
         req = urllib.request.Request(
             f"{args.server.rstrip('/')}/api/robots/{args.id}/telemetry",

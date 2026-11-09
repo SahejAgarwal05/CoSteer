@@ -129,6 +129,9 @@ function render(cars) {
   $('displacement').textContent = measurement(car.displacement_cm);
   $('bearing').textContent = measurement(car.bearing_deg);
   $('displacement-bearing').textContent = measurement(car.displacement_bearing_deg);
+  $('collided').textContent = car.collided == null ? '—' : car.collided ? 'COLLIDED' : 'Clear';
+  $('collision-count').textContent = Number.isInteger(car.collision_count)
+    ? `${car.collision_count} so far` : 'Count unavailable';
   $('game-status').textContent = car.game_ended ? 'Ended' : 'Not ended';
   $('user-command').textContent = car.left_command === 1 ? 'W' : car.left_command === -1 ? 'S' : 'STOP';
   $('freshness').textContent = `Last telemetry update: ${car.telemetry_age_ms} ms ago`;

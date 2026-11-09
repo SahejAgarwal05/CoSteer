@@ -54,7 +54,7 @@ struct Car {
     std::string id, name, bootId, session;
     json digitalPin = nullptr, digitalValue = nullptr;
     json distanceCm = nullptr, displacementCm = nullptr, bearingDeg = nullptr,
-         displacementBearingDeg = nullptr;
+         displacementBearingDeg = nullptr, collided = nullptr, collisionCount = nullptr;
     bool gameEnded = false;
     bool timerStarted = false;
     Time seen{}, started{}, commandAt{};
@@ -96,6 +96,7 @@ class Game {
                 {"digital_pin", c.digitalPin}, {"digital_value", c.digitalValue},
                 {"distance_cm", c.distanceCm}, {"displacement_cm", c.displacementCm},
                 {"bearing_deg", c.bearingDeg}, {"displacement_bearing_deg", c.displacementBearingDeg},
+                {"collided", c.collided}, {"collision_count", c.collisionCount},
                 {"game_ended", c.gameEnded},
                 {"telemetry_age_ms", age(now, c.seen)}, {"left_command", c.left},
                 {"timer_started", c.timerStarted}, {"remaining_ms", remaining(c, now)}};
@@ -122,15 +123,28 @@ public:
             value = static_cast<int>(numberField(j, "digital_value", 0, 1));
         }
         // Missing/null means unavailable, never a fabricated zero measurement.
-        auto reading = [&](const char* key, double high) -> json {
+        auto reading = [&](const char* key, double high, double low = 0) -> json {
             if (!j.contains(key) || j[key].is_null()) return nullptr;
-            return numberField(j, key, 0, high);
+            return numberField(j, key, low, high);
         };
-        auto distance = reading("distance_cm", 1000);
-        // Bearings are clockwise from the car's starting direction.
-        auto displacement = reading("displacement_cm", 1000000);
-        auto bearing = reading("bearing_deg", 360);
-        auto displacementBearing = reading("displacement_bearing_deg", 360);
+        auto distance = reading("distance_cm", 1000); // Ultrasonic range: never negative.
+        // Angles are from the car's starting direction, positive clockwise.
+        // Displacement is negative behind the start, with its direction
+        // then measured along the line pointing back (-90..90).
+        auto displacement = reading("displacement_cm", 1000000, -1000000);
+        auto bearing = reading("bearing_deg", 180, -180);
+        auto displacementBearing = reading("displacement_bearing_deg", 90, -90);
+        // collided clears once the car recovers; the count only grows.
+        json collided = nullptr, collisionCount = nullptr;
+        if (j.contains("collided") && !j["collided"].is_null()) {
+            if (!j["collided"].is_boolean()) throw ApiError(400, "collided must be a boolean");
+            collided = j["collided"];
+        }
+        if (j.contains("collision_count") && !j["collision_count"].is_null()) {
+            if (!j["collision_count"].is_number_integer())
+                throw ApiError(400, "collision_count must be an integer");
+            collisionCount = static_cast<int64_t>(numberField(j, "collision_count", 0, 1000000));
+        }
         if (j.contains("game_ended") && !j["game_ended"].is_boolean())
             throw ApiError(400, "game_ended must be a boolean");
         const bool ended = j.value("game_ended", false);
@@ -148,6 +162,7 @@ public:
         c.digitalPin = pin; c.digitalValue = value; c.seen = now;
         c.distanceCm = distance; c.displacementCm = displacement;
         c.bearingDeg = bearing; c.displacementBearingDeg = displacementBearing;
+        c.collided = collided; c.collisionCount = collisionCount;
         c.gameEnded = ended;
         if (ended) release(c);
         // Start once, using the current authenticated command and this fresh pin sample.

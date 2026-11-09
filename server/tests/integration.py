@@ -107,24 +107,29 @@ class ServerTest(unittest.TestCase):
         auth = {"Authorization": "Bearer " + SECRET}
         path = "/api/robots/sensor-car/telemetry"
         sample = {"name": "Sensor car", "boot_id": "s1", "distance_cm": 25.4,
-                  "displacement_cm": 141.4, "bearing_deg": 90.5,
-                  "displacement_bearing_deg": 0, "game_ended": False}
+                  "displacement_cm": -141.4, "bearing_deg": 90.5,
+                  "displacement_bearing_deg": 0, "collided": True, "collision_count": 2,
+                  "game_ended": False}
         self.assertEqual(self.request(path, sample, auth)[0], 200)
         token = self.request("/api/cars/sensor-car/start", {})[1]["session_token"]
         session = {"X-Session-Token": token}
         self.assertEqual(self.request("/api/cars/sensor-car/control", {"left": 1, "seq": 0}, session)[0], 200)
         self.assertEqual(self.request(path, {**sample, "game_ended": "true"}, auth)[0], 400)
+        self.assertEqual(self.request(path, {**sample, "collided": "yes"}, auth)[0], 400)
+        self.assertEqual(self.request(path, {**sample, "collision_count": -1}, auth)[0], 400)
+        self.assertEqual(self.request(path, {**sample, "distance_cm": -0.1}, auth)[0], 400)
         reply = self.request(path, {**sample, "game_ended": True}, auth)[1]
         self.assertEqual(reply, {"left": 0, "ttl_ms": 0, "game_active": False,
                                  "timer_started": False, "remaining_ms": 0})
         car = next(c for c in self.request("/api/cars")[1]["cars"] if c["id"] == "sensor-car")
-        for key in ("distance_cm", "displacement_cm", "bearing_deg", "displacement_bearing_deg"):
+        for key in ("distance_cm", "displacement_cm", "bearing_deg", "displacement_bearing_deg",
+                    "collided", "collision_count"):
             self.assertEqual(car[key], sample[key])
         self.assertTrue(car["game_ended"])
         self.assertFalse(car["available"])
         self.assertEqual(self.request("/api/cars/sensor-car/start", {})[0], 409)
         self.assertEqual(self.request("/api/cars/sensor-car/control", {"left": 1, "seq": 1}, session)[0], 403)
-        self.assertEqual(self.request(path, {**sample, "distance_cm": None}, auth)[0], 200)
+        self.assertEqual(self.request(path, {**sample, "distance_cm": None, "displacement_cm": None}, auth)[0], 200)
         self.assertEqual(self.request("/api/cars/sensor-car/start", {})[0], 200)
 
     def test_synchronized_countdown(self):
