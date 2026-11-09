@@ -53,7 +53,8 @@ inline std::string newToken() {
 struct Car {
     std::string id, name, bootId, session;
     json digitalPin = nullptr, digitalValue = nullptr;
-    json distanceCm = nullptr, leftRpm = nullptr, rightRpm = nullptr;
+    json distanceCm = nullptr, displacementCm = nullptr, bearingDeg = nullptr,
+         displacementBearingDeg = nullptr;
     bool gameEnded = false;
     bool timerStarted = false;
     Time seen{}, started{}, commandAt{};
@@ -93,7 +94,8 @@ class Game {
         return {{"id", c.id}, {"name", c.name}, {"online", online},
                 {"available", online && c.session.empty() && !c.gameEnded}, {"in_game", !c.session.empty()},
                 {"digital_pin", c.digitalPin}, {"digital_value", c.digitalValue},
-                {"distance_cm", c.distanceCm}, {"left_rpm", c.leftRpm}, {"right_rpm", c.rightRpm},
+                {"distance_cm", c.distanceCm}, {"displacement_cm", c.displacementCm},
+                {"bearing_deg", c.bearingDeg}, {"displacement_bearing_deg", c.displacementBearingDeg},
                 {"game_ended", c.gameEnded},
                 {"telemetry_age_ms", age(now, c.seen)}, {"left_command", c.left},
                 {"timer_started", c.timerStarted}, {"remaining_ms", remaining(c, now)}};
@@ -125,8 +127,10 @@ public:
             return numberField(j, key, 0, high);
         };
         auto distance = reading("distance_cm", 1000);
-        auto leftRpm = reading("left_rpm", 100000);
-        auto rightRpm = reading("right_rpm", 100000);
+        // Bearings are clockwise from the car's starting direction.
+        auto displacement = reading("displacement_cm", 1000000);
+        auto bearing = reading("bearing_deg", 360);
+        auto displacementBearing = reading("displacement_bearing_deg", 360);
         if (j.contains("game_ended") && !j["game_ended"].is_boolean())
             throw ApiError(400, "game_ended must be a boolean");
         const bool ended = j.value("game_ended", false);
@@ -142,7 +146,8 @@ public:
         if (c.bootId != boot) release(c);
         c.id = id; c.name = name; c.bootId = boot;
         c.digitalPin = pin; c.digitalValue = value; c.seen = now;
-        c.distanceCm = distance; c.leftRpm = leftRpm; c.rightRpm = rightRpm;
+        c.distanceCm = distance; c.displacementCm = displacement;
+        c.bearingDeg = bearing; c.displacementBearingDeg = displacementBearing;
         c.gameEnded = ended;
         if (ended) release(c);
         // Start once, using the current authenticated command and this fresh pin sample.

@@ -33,7 +33,9 @@ try:
         sample = {"name": "Demo car (simulation)", "boot_id": boot_id,
                   "digital_pin": 27, "digital_value": int(started) % 2,
                   "distance_cm": round(50 + 30 * math.sin(started), 1),
-                  "left_rpm": abs(left) * 90, "right_rpm": 75 if game_started is not None else 0,
+                  "displacement_cm": round(100 + 50 * math.sin(started / 5), 1),
+                  "bearing_deg": round((started * 20) % 360, 1),
+                  "displacement_bearing_deg": round((started * 5) % 360, 1),
                   "game_ended": game_ended}
         req = urllib.request.Request(
             f"{args.server.rstrip('/')}/api/robots/{args.id}/telemetry",

@@ -126,8 +126,9 @@ function render(cars) {
   $('digital-level').textContent = car.digital_value == null ? 'Unavailable' : car.digital_value === 1 ? 'HIGH' : 'LOW';
   const measurement = value => Number.isFinite(value) ? value.toFixed(1) : '—';
   $('distance').textContent = measurement(car.distance_cm);
-  $('left-rpm').textContent = measurement(car.left_rpm);
-  $('right-rpm').textContent = measurement(car.right_rpm);
+  $('displacement').textContent = measurement(car.displacement_cm);
+  $('bearing').textContent = measurement(car.bearing_deg);
+  $('displacement-bearing').textContent = measurement(car.displacement_bearing_deg);
   $('game-status').textContent = car.game_ended ? 'Ended' : 'Not ended';
   $('user-command').textContent = car.left_command === 1 ? 'W' : car.left_command === -1 ? 'S' : 'STOP';
   $('freshness').textContent = `Last telemetry update: ${car.telemetry_age_ms} ms ago`;

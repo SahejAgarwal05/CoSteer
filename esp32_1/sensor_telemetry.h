@@ -52,12 +52,12 @@ void acceptSensorLine() {
   JsonDocument next;
   if (deserializeJson(next, sensorLine) ||
       !validSensorReading(next, "distance_cm", 1000) ||
-      !validSensorReading(next, "left_rpm", 100000) ||
-      !validSensorReading(next, "right_rpm", 100000) ||
-      !validSensorReading(next, "gyro_z_dps", 2000, -2000) ||
+      !validSensorReading(next, "bearing_deg", 360) ||
+      !validSensorReading(next, "displacement_cm", 1000000) ||
+      !validSensorReading(next, "displacement_bearing_deg", 360) ||
       !next["game_ended"].is<bool>()) {
-    Serial.println("Invalid sensor sample: expected distance_cm, left_rpm, right_rpm, "
-                   "gyro_z_dps, game_ended.");
+    Serial.println("Invalid sensor sample: expected distance_cm, bearing_deg, "
+                   "displacement_cm, displacement_bearing_deg, game_ended.");
     return;
   }
   // A complete valid sample replaces all readings atomically.
@@ -96,7 +96,7 @@ void appendSensorTelemetry(JsonDocument& sample) {
   if (!sensorMutex) return;
   xSemaphoreTake(sensorMutex, portMAX_DELAY);
   const bool fresh = sensorSeen && millis() - sensorReceivedAt < SENSOR_STALE_MS;
-  for (const char* key : {"distance_cm", "left_rpm", "right_rpm", "gyro_z_dps"}) {
+  for (const char* key : {"distance_cm", "bearing_deg", "displacement_cm", "displacement_bearing_deg"}) {
     if (fresh) sample[key] = sensorReadings[key];
     else sample[key] = nullptr;
   }

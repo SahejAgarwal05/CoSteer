@@ -8,6 +8,7 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +25,8 @@
 /* PTB0/1: I2C SCL/SDA (J4-2/4). PTC4/0: ultrasonic TRIG/ECHO
  * (J1-7/5). PTC5: line (J1-15). PTC6/7: Hall L/R (J1-9/11).
  * PTA12/13: PWM L/R (J1-8/J2-2; unused if enable is tied high).
- * PTE20/21: left direction
- * (J4-1/3). PTD2/3: right direction (J2-4/J1-6).
+ * PTD6/7: left direction (J2-8/J2-10). PTD2/3: right direction
+ * (J2-4/J1-6).
  * PTE30: buzzer (J1-16). PTA4: board SW3.
  * UART2 TX PTE22 (J4-5) -> ESP32_1 RX GPIO21.
  * UART2 RX PTE23 (J4-7) <- ESP32_1 TX GPIO17. Common ground, 3.3 V.
@@ -39,8 +40,8 @@
 #define HALL_R 7U
 #define PWM_L 12U
 #define PWM_R 13U
-#define DIR_L1 20U
-#define DIR_L2 21U
+#define DIR_L1 6U
+#define DIR_L2 7U
 #define DIR_R1 2U
 #define DIR_R2 3U
 #define BUZZER 30U
@@ -49,23 +50,33 @@
 #define GREEN 5U
 #define BLUE 29U
 #define PULSES_PER_REV 20U /* Replace after measuring the wheel encoder. */
+#define WHEEL_DIAMETER_CM 6.5f /* Replace after driving a measured 1 m. */
+#define CM_PER_PULSE (3.14159265f * WHEEL_DIAMETER_CM / PULSES_PER_REV)
+#define ODOM_MS 10U
+#define GYRO_LSB_PER_DPS 65.5f /* +-500 deg/s range. */
+#define GYRO_DEADBAND_DPS 0.3f
+#define BIAS_SAMPLES 200U /* 2 s of stillness at 100 Hz. */
+#define STILL_MS 500U /* Motors off this long before the car counts as still. */
 #define OBSTACLE_CM 15U
 #define GAME_MS 300000U
 #define SAMPLE_MS 100U
 #define TEST_DUTY 20
+#define DEBUG_PRINTS 1 /* 1 enables the debug console prints. */
 #define UART_BAUD 115200U
 #define UART_TX 22U
 #define UART_RX 23U
 #define COMMAND_TIMEOUT_MS 250U
 #define MOTOR_COMMAND_FLAG 0x80U
-#define UART_TX_SIZE 128U
+#define UART_TX_SIZE 160U
 
 typedef struct { int8_t left, right; } MotorCommand;
 
+/* Pose: bearing is clockwise from the starting direction. x is forward of
+ * the start point and y is to its right. */
 typedef struct {
-    uint16_t distanceCm, leftRpm, rightRpm;
-    int16_t accelX, accelY, accelZ, gyroZ;
-    bool lineFound, distanceOk, mpuOk, sensorOk, gameEnded, gameStarted;
+    uint16_t distanceCm;
+    float bearingDeg, xCm, yCm;
+    bool lineFound, distanceOk, mpuOk, poseOk, sensorOk, gameEnded, gameStarted;
     TickType_t startedAt;
 } SensorState;
 typedef enum { EVENT_COLLISION, EVENT_FINISH, EVENT_FAULT } Event;
@@ -75,6 +86,9 @@ static QueueHandle_t commandQueue;
 static SemaphoreHandle_t stateMutex;
 static SensorState state;
 static volatile uint32_t leftPulses, rightPulses;
+/* Per wheel (0 left, 1 right): current output sign, and the last nonzero
+ * sign so pulses while coasting keep their direction. */
+static volatile int8_t wheelOut[2], wheelDir[2] = {1, 1};
 static char uartTxLine[UART_TX_SIZE];
 static volatile uint8_t uartTxLength, uartTxPosition;
 
@@ -124,7 +138,7 @@ static void timersInit(void)
 
 static void wheel(bool left, int percent)
 {
-    GPIO_Type *port = left ? GPIOE : GPIOD;
+    GPIO_Type *port = GPIOD;
     uint32_t a = left ? DIR_L1 : DIR_R1;
     uint32_t b = left ? DIR_L2 : DIR_R2;
     if (percent > 100) percent = 100;
@@ -132,6 +146,8 @@ static void wheel(bool left, int percent)
     port->PCOR = (1UL << a) | (1UL << b);
     if (percent > 0) port->PSOR = 1UL << a;
     if (percent < 0) port->PSOR = 1UL << b;
+    wheelOut[left ? 0 : 1] = (int8_t)(percent > 0 ? 1 : percent < 0 ? -1 : 0);
+    if (percent != 0) wheelDir[left ? 0 : 1] = wheelOut[left ? 0 : 1];
     TPM1->CONTROLS[left ? 0 : 1].CnV =
         (uint32_t)(percent < 0 ? -percent : percent) * (TPM1->MOD + 1U) / 100U;
 }
@@ -244,46 +260,88 @@ static int16_t word(uint8_t high, uint8_t low)
 {
     return (int16_t)(((uint16_t)high << 8) | low);
 }
-static bool readMpu(SensorState *sample)
+static bool readGyroZ(int16_t *raw)
 {
-    uint8_t b[14];
-    if (!mpuRead(0x3B, b, sizeof(b))) return false;
-    sample->accelX = word(b[0], b[1]);
-    sample->accelY = word(b[2], b[3]);
-    sample->accelZ = word(b[4], b[5]);
-    sample->gyroZ = word(b[12], b[13]);
+    uint8_t b[2];
+    if (!mpuRead(0x47, b, sizeof(b))) return false;
+    *raw = word(b[0], b[1]);
     return true;
+}
+
+/* A reset mid-read can leave the MPU holding SDA low. Clock SCL until it
+ * lets go, then send a stop. */
+static void i2cRecover(void)
+{
+    i2cRelease(MPU_SDA);
+    for (int i = 0; i < 9 && !(GPIOB->PDIR & (1UL << MPU_SDA)); i++) {
+        i2cLow(MPU_SCL);
+        delayUs(5);
+        (void)sclHigh();
+    }
+    i2cStop();
 }
 
 static bool mpuInit(void)
 {
     uint8_t who = 0;
+    bool scl, sda;
+    i2cRelease(MPU_SCL);
+    i2cRelease(MPU_SDA);
+    delayUs(5);
+    /* Idle bus should read scl=1 sda=1. */
+    scl = (GPIOB->PDIR & (1UL << MPU_SCL)) != 0U;
+    sda = (GPIOB->PDIR & (1UL << MPU_SDA)) != 0U;
+    if (scl && !sda) i2cRecover();
     /* 0x68 MPU6050, 0x70 MPU6500, 0x71/0x73 MPU9250/9255, 0x72/0x98 clones. */
     bool ok = mpuRead(0x75, &who, 1) &&
               (who == 0x68 || who == 0x70 || who == 0x71 || who == 0x72 ||
                who == 0x73 || who == 0x98) &&
-              mpuWrite(0x6B, 0);
-    PRINTF("MPU who=0x%02x ready=%d\r\n", who, ok);
+              mpuWrite(0x6B, 0) &&
+              mpuWrite(0x19, 9) &&    /* 100 Hz sample rate. */
+              mpuWrite(0x1A, 3) &&    /* ~42 Hz low-pass filter. */
+              mpuWrite(0x1B, 0x08);   /* +-500 deg/s. */
+#if DEBUG_PRINTS
+    PRINTF("MPU idle scl=%d sda=%d who=0x%02x ready=%d\r\n", scl, sda, who, ok);
+#endif
     return ok;
 }
 
 static bool distance(uint16_t *cm)
 {
-    uint16_t start, pulse;
+    uint16_t start, pulse = 0;
+    bool ok = false;
+    /* Stop the odometry task from stretching the echo timing. Interrupts
+     * still run, and the timeouts cap the pause at about 35 ms. */
+    vTaskSuspendAll();
     GPIOC->PCOR = 1UL << TRIG;
     delayUs(2);
     GPIOC->PSOR = 1UL << TRIG;
     delayUs(10);
     GPIOC->PCOR = 1UL << TRIG;
     start = (uint16_t)TPM2->CNT;
-    while (!(GPIOC->PDIR & (1UL << ECHO)))
-        if ((uint16_t)((uint16_t)TPM2->CNT - start) > 30000U) return false;
-    start = (uint16_t)TPM2->CNT;
-    while (GPIOC->PDIR & (1UL << ECHO))
-        if ((uint16_t)((uint16_t)TPM2->CNT - start) > 30000U) return false;
-    pulse = (uint16_t)((uint16_t)TPM2->CNT - start);
-    *cm = pulse / 58U; /* HC-SR04-style pulse; verify against actual module. */
-    return true;
+    while (!(GPIOC->PDIR & (1UL << ECHO)) &&
+           (uint16_t)((uint16_t)TPM2->CNT - start) <= 5000U) { }
+    if (GPIOC->PDIR & (1UL << ECHO)) {
+        start = (uint16_t)TPM2->CNT;
+        while ((GPIOC->PDIR & (1UL << ECHO)) &&
+               (uint16_t)((uint16_t)TPM2->CNT - start) <= 30000U) { }
+        if (!(GPIOC->PDIR & (1UL << ECHO))) {
+            pulse = (uint16_t)((uint16_t)TPM2->CNT - start);
+            ok = true;
+        }
+    }
+    (void)xTaskResumeAll();
+    if (ok) *cm = pulse / 58U; /* HC-SR04-style pulse; verify against actual module. */
+    return ok;
+}
+
+/* Formats one decimal place without %f, which the printf here lacks. */
+static void tenths(char *out, size_t size, float value)
+{
+    int32_t t = (int32_t)(value * 10.0f + (value < 0.0f ? -0.5f : 0.5f));
+    uint32_t m = (uint32_t)(t < 0 ? -t : t);
+    snprintf(out, size, "%s%lu.%lu", t < 0 ? "-" : "",
+             (unsigned long)(m / 10U), (unsigned long)(m % 10U));
 }
 
 void PORTC_PORTD_IRQHandler(void)
@@ -372,8 +430,8 @@ static void hardwareInit(void)
     input(PORTC, GPIOC, HALL_L);
     input(PORTC, GPIOC, HALL_R);
     input(PORTA, GPIOA, BUTTON);
-    output(PORTE, GPIOE, DIR_L1);
-    output(PORTE, GPIOE, DIR_L2);
+    output(PORTD, GPIOD, DIR_L1);
+    output(PORTD, GPIOD, DIR_L2);
     output(PORTD, GPIOD, DIR_R1);
     output(PORTD, GPIOD, DIR_R2);
     output(PORTE, GPIOE, BUZZER);
@@ -403,32 +461,20 @@ static void sensorTask(void *arg)
     bool oldObstacle = false, oldFault = false, oldFinish = false;
     unsigned report = 0;
     TickType_t last = xTaskGetTickCount();
-    bool mpuReady = false;
     (void)arg;
     for (;;) {
-        uint32_t l, r;
-        bool rangeOk = distance(&sample.distanceCm);
-        /* Retry about once a second so the debug print does not flood. */
-        if (!mpuReady && report == 0U) mpuReady = mpuInit();
-        bool motionOk = mpuReady && readMpu(&sample);
-        if (!motionOk) mpuReady = false;
-        bool obstacle = rangeOk && sample.distanceCm <= OBSTACLE_CM;
-        sample.lineFound = !(GPIOC->PDIR & (1UL << LINE)); /* Active low. */
-        sample.distanceOk = rangeOk;
-        sample.mpuOk = motionOk;
-        sample.sensorOk = rangeOk && motionOk;
-        taskENTER_CRITICAL();
-        l = leftPulses; r = rightPulses;
-        leftPulses = 0; rightPulses = 0;
-        taskEXIT_CRITICAL();
-        sample.leftRpm = (uint16_t)(l * 600U / PULSES_PER_REV);
-        sample.rightRpm = (uint16_t)(r * 600U / PULSES_PER_REV);
+        uint16_t cm = 0;
+        bool rangeOk = distance(&cm);
+        bool lineFound = !(GPIOC->PDIR & (1UL << LINE)); /* Active low. */
+        bool obstacle = rangeOk && cm <= OBSTACLE_CM;
+        /* Update only this task's fields; odometryTask owns the pose. */
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-            sample.gameEnded = state.gameEnded ||
-                               (state.gameStarted && sample.lineFound);
-            sample.gameStarted = state.gameStarted;
-            sample.startedAt = state.startedAt;
-            state = sample;
+            if (rangeOk) state.distanceCm = cm;
+            state.distanceOk = rangeOk;
+            state.lineFound = lineFound;
+            state.sensorOk = rangeOk && state.mpuOk;
+            state.gameEnded = state.gameEnded || (state.gameStarted && lineFound);
+            sample = state;
             xSemaphoreGive(stateMutex);
         }
         bool finishNow = sample.gameStarted && sample.lineFound;
@@ -448,18 +494,110 @@ static void sensorTask(void *arg)
         oldFinish = finishNow;
         if (++report == 10U) {
             report = 0;
-            /* PRINTF shows negative %d as unsigned and lacks %f, so print
-             * the sign by hand. 131 counts per deg/s at the default range. */
-            uint32_t tenths = ((uint32_t)abs(sample.gyroZ) * 10U + 65U) / 131U;
-            bool saturated = sample.gyroZ >= 32767 || sample.gyroZ <= -32767;
-            PRINTF("sensor ok=%d range=%d mpu=%d distance=%d cm line=%d "
-                   "Hall RPM L=%d R=%d gyroZ=%s%u.%u deg/s%s\r\n",
-                   sample.sensorOk, rangeOk, motionOk, sample.distanceCm,
-                   sample.lineFound, sample.leftRpm, sample.rightRpm,
-                   sample.gyroZ < 0 && tenths > 0U ? "-" : "", tenths / 10U, tenths % 10U,
-                   saturated ? " (max)" : "");
+#if DEBUG_PRINTS
+            char b[12], x[12], y[12];
+            tenths(b, sizeof(b), sample.bearingDeg);
+            tenths(x, sizeof(x), sample.xCm);
+            tenths(y, sizeof(y), sample.yCm);
+            PRINTF("sensor ok=%d range=%d mpu=%d pose=%d distance=%d cm line=%d "
+                   "bearing=%s deg x=%s cm y=%s cm\r\n",
+                   sample.sensorOk, rangeOk, sample.mpuOk, sample.poseOk,
+                   sample.distanceCm, sample.lineFound, b, x, y);
+#endif
         }
         vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
+    }
+}
+
+static void publishPose(bool mpuOk, bool poseOk, float heading, float x, float y)
+{
+    float bearing = fmodf(-heading, 360.0f);
+    if (bearing < 0.0f) bearing += 360.0f;
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+        state.mpuOk = mpuOk;
+        state.poseOk = poseOk;
+        state.bearingDeg = bearing;
+        state.xCm = x;
+        state.yCm = -y;
+        xSemaphoreGive(stateMutex);
+    }
+}
+
+/* Dead reckoning at 100 Hz: gyro Z gives heading, Hall pulses give distance.
+ * Keep the car still for about 2.5 s after power-up while the gyro bias is
+ * measured; the pose stays invalid until then. */
+static void odometryTask(void *arg)
+{
+    TickType_t last = xTaskGetTickCount(), stillSince = last;
+    uint16_t stamp = (uint16_t)TPM2->CNT;
+    bool mpuReady = false;
+    unsigned retry = 0, failures = 0, biasCount = 0;
+    float biasSum = 0.0f, bias = 0.0f, rate = 0.0f;
+    float heading = 0.0f, x = 0.0f, y = 0.0f; /* deg CCW, cm, y to the left. */
+    (void)arg;
+    for (;;) {
+        int16_t raw = 0;
+        uint32_t l, r;
+        uint16_t now;
+        float dt, newRate, oldHeading, d, mid;
+        bool still, settled;
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(ODOM_MS));
+        taskENTER_CRITICAL();
+        l = leftPulses; r = rightPulses;
+        leftPulses = 0; rightPulses = 0;
+        taskEXIT_CRITICAL();
+        still = wheelOut[0] == 0 && wheelOut[1] == 0 && l == 0U && r == 0U;
+        if (!still) stillSince = last;
+        settled = last - stillSince >= pdMS_TO_TICKS(STILL_MS);
+        if (!mpuReady) {
+            /* Retry about once a second so the debug print does not flood. */
+            if (retry++ % (1000U / ODOM_MS) == 0U) mpuReady = mpuInit();
+            stamp = (uint16_t)TPM2->CNT;
+            rate = 0.0f;
+            failures = 0;
+            if (!mpuReady) {
+                publishPose(false, false, heading, x, y);
+                continue;
+            }
+        }
+        /* The scheduler pause in distance() keeps gaps well under the
+         * 65 ms wrap of this microsecond counter. */
+        now = (uint16_t)TPM2->CNT;
+        dt = (float)(uint16_t)(now - stamp) * 1e-6f;
+        stamp = now;
+        if (readGyroZ(&raw)) failures = 0;
+        else if (++failures >= 10U) {
+            mpuReady = false;
+            continue;
+        }
+        if (biasCount < BIAS_SAMPLES) {
+            /* Start over if the car moves during calibration. */
+            if (!settled) { biasCount = 0; biasSum = 0.0f; }
+            else if (failures == 0U) {
+                biasSum += raw;
+                if (++biasCount == BIAS_SAMPLES) bias = biasSum / BIAS_SAMPLES;
+            }
+            publishPose(true, false, heading, x, y);
+            continue;
+        }
+        if (failures == 0U) {
+            float centred = (float)raw - bias;
+            /* While parked, slowly track bias drift; ignore large readings
+             * such as the car being turned by hand. */
+            if (settled && fabsf(centred) < 3.0f * GYRO_LSB_PER_DPS)
+                bias += 0.01f * centred;
+            newRate = ((float)raw - bias) / GYRO_LSB_PER_DPS;
+            if (fabsf(newRate) < GYRO_DEADBAND_DPS) newRate = 0.0f;
+        } else newRate = rate; /* Hold the last rate through a missed read. */
+        oldHeading = heading;
+        heading += 0.5f * (rate + newRate) * dt; /* Trapezoidal integration. */
+        rate = newRate;
+        /* Signed centre distance; heading at mid-step for the direction. */
+        d = 0.5f * CM_PER_PULSE * ((float)l * wheelDir[0] + (float)r * wheelDir[1]);
+        mid = 0.5f * (oldHeading + heading) * (3.14159265f / 180.0f);
+        x += d * cosf(mid);
+        y += d * sinf(mid);
+        publishPose(true, true, heading, x, y);
     }
 }
 
@@ -476,6 +614,15 @@ static void motorTask(void *arg)
         bool valid = false;
         bool fresh;
         if (xQueueReceive(commandQueue, &command, 0) == pdTRUE) {
+#if DEBUG_PRINTS
+            /* Commands repeat every 50 ms, so print only changes. */
+            if (!uartSeen || command.left * 100 != leftCommand ||
+                command.right * 100 != rightCommand) {
+                static const char *const names[] = {"rev", "stop", "fwd"};
+                PRINTF("ESP cmd L=%s R=%s\r\n", names[command.left + 1],
+                       names[command.right + 1]);
+            }
+#endif
             leftCommand = command.left * 100;
             rightCommand = command.right * 100;
             uartSeen = true;
@@ -550,8 +697,7 @@ static void telemetryTask(void *arg)
     for (;;) {
         SensorState current;
         char line[UART_TX_SIZE];
-        char distanceField[12];
-        char gyroField[12];
+        char distanceField[12], bearingField[12], dispField[12], dispBearingField[12];
         if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
             current = state;
             xSemaphoreGive(stateMutex);
@@ -559,19 +705,26 @@ static void telemetryTask(void *arg)
                 snprintf(distanceField, sizeof(distanceField), "%u",
                          (unsigned)current.distanceCm);
             else strcpy(distanceField, "null");
-            if (current.mpuOk) {
-                /* deg/s to one decimal without floats; 131 counts per deg/s. */
-                unsigned tenths = ((unsigned)abs(current.gyroZ) * 10U + 65U) / 131U;
-                snprintf(gyroField, sizeof(gyroField), "%s%u.%u",
-                         current.gyroZ < 0 && tenths > 0U ? "-" : "",
-                         tenths / 10U, tenths % 10U);
-            } else strcpy(gyroField, "null");
+            strcpy(bearingField, "null");
+            strcpy(dispField, "null");
+            strcpy(dispBearingField, "null");
+            if (current.poseOk) {
+                float disp = sqrtf(current.xCm * current.xCm + current.yCm * current.yCm);
+                tenths(bearingField, sizeof(bearingField), current.bearingDeg);
+                tenths(dispField, sizeof(dispField), disp);
+                /* Direction from the start to the car, clockwise from the
+                 * starting direction. Undefined until the car has moved. */
+                if (disp >= 1.0f) {
+                    float dir = atan2f(current.yCm, current.xCm) * (180.0f / 3.14159265f);
+                    tenths(dispBearingField, sizeof(dispBearingField),
+                           dir < 0.0f ? dir + 360.0f : dir);
+                }
+            }
             int n = snprintf(line, sizeof(line),
-                             "{\"distance_cm\":%s,\"left_rpm\":%u,"
-                             "\"right_rpm\":%u,\"gyro_z_dps\":%s,"
+                             "{\"distance_cm\":%s,\"bearing_deg\":%s,"
+                             "\"displacement_cm\":%s,\"displacement_bearing_deg\":%s,"
                              "\"game_ended\":%s}\n",
-                             distanceField, (unsigned)current.leftRpm,
-                             (unsigned)current.rightRpm, gyroField,
+                             distanceField, bearingField, dispField, dispBearingField,
                              current.gameEnded ? "true" : "false");
             if (n > 0 && n < (int)sizeof(line)) uartSend(line, (size_t)n);
         }
@@ -599,7 +752,9 @@ int main(void)
         xTaskCreate(feedbackTask, "feedback", configMINIMAL_STACK_SIZE + 100,
                     NULL, 2, NULL) != pdPASS ||
         xTaskCreate(telemetryTask, "uart_tx", configMINIMAL_STACK_SIZE + 200,
-                    NULL, 1, NULL) != pdPASS) {
+                    NULL, 1, NULL) != pdPASS ||
+        xTaskCreate(odometryTask, "odometry", configMINIMAL_STACK_SIZE + 200,
+                    NULL, 3, NULL) != pdPASS) {
         stopMotors(); led(true, false);
         for (;;) { }
     }

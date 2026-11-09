@@ -119,13 +119,15 @@ int main() {
     // Sensor-only telemetry, nullable readings, and robot-triggered game end.
     Game sensors;
     json sensor = {{"name", "Sensor car"}, {"boot_id", "s1"},
-                   {"distance_cm", 12.5}, {"left_rpm", 0}, {"right_rpm", 60.25}, {"game_ended", false}};
+                   {"distance_cm", 12.5}, {"displacement_cm", 141.4}, {"bearing_deg", 90.5},
+                   {"displacement_bearing_deg", 0}, {"game_ended", false}};
     sensors.telemetry("s", sensor, t);
     auto sensorToken = sensors.start("s", t)["session_token"].get<std::string>();
     sensors.control("s", sensorToken, {{"left", 1}, {"seq", 0}}, t);
     auto before = sensors.list(t);
-    for (const auto& key : {"distance_cm", "left_rpm", "right_rpm"}) {
-        for (const json& invalid : {json(-1), json("12"), json(true), json(100001)}) {
+    for (const auto& key : {"distance_cm", "displacement_cm", "bearing_deg",
+                            "displacement_bearing_deg"}) {
+        for (const json& invalid : {json(-1), json("12"), json(true), json(10000001)}) {
             auto badSensor = sensor; badSensor[key] = invalid;
             fails(400, [&] { sensors.telemetry("s", badSensor, t + 10ms); });
             assert(sensors.list(t) == before);
@@ -137,8 +139,11 @@ int main() {
     auto endedReply = sensors.telemetry("s", sensor, t + 20ms);
     assert(endedReply["left"] == 0 && endedReply["ttl_ms"] == 0 && !endedReply["game_active"]);
     auto sensorView = sensors.list(t + 20ms)["cars"][0];
-    assert(sensorView["distance_cm"] == 12.5 && sensorView["left_rpm"] == 0);
-    assert(sensorView["right_rpm"] == 60.25 && sensorView["game_ended"] == true);
+    assert(sensorView["distance_cm"] == 12.5 && sensorView["displacement_cm"] == 141.4);
+    assert(sensorView["bearing_deg"] == 90.5 && sensorView["displacement_bearing_deg"] == 0);
+    assert(sensorView["game_ended"] == true);
+    auto pastNorth = sensor; pastNorth["bearing_deg"] = 360.1;
+    fails(400, [&] { sensors.telemetry("s", pastNorth, t + 10ms); });
     assert(sensorView["digital_pin"].is_null() && !sensorView["available"]);
     fails(403, [&] { sensors.control("s", sensorToken, {{"left", 1}, {"seq", 1}}, t + 20ms); });
     fails(409, [&] { sensors.start("s", t + 20ms); });

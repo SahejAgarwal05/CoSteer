@@ -107,7 +107,8 @@ class ServerTest(unittest.TestCase):
         auth = {"Authorization": "Bearer " + SECRET}
         path = "/api/robots/sensor-car/telemetry"
         sample = {"name": "Sensor car", "boot_id": "s1", "distance_cm": 25.4,
-                  "left_rpm": 0, "right_rpm": 120.5, "game_ended": False}
+                  "displacement_cm": 141.4, "bearing_deg": 90.5,
+                  "displacement_bearing_deg": 0, "game_ended": False}
         self.assertEqual(self.request(path, sample, auth)[0], 200)
         token = self.request("/api/cars/sensor-car/start", {})[1]["session_token"]
         session = {"X-Session-Token": token}
@@ -117,7 +118,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(reply, {"left": 0, "ttl_ms": 0, "game_active": False,
                                  "timer_started": False, "remaining_ms": 0})
         car = next(c for c in self.request("/api/cars")[1]["cars"] if c["id"] == "sensor-car")
-        for key in ("distance_cm", "left_rpm", "right_rpm"):
+        for key in ("distance_cm", "displacement_cm", "bearing_deg", "displacement_bearing_deg"):
             self.assertEqual(car[key], sample[key])
         self.assertTrue(car["game_ended"])
         self.assertFalse(car["available"])
